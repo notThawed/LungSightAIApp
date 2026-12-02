@@ -1,7 +1,8 @@
-// Dashboard data for the mobile app. Reads run with the signed-in user's
-// session, so the database only returns the user's own hospital
-// (migration 20261122000000_mobile_hospital_scope). The explicit hospital
-// filters below are an extra guard, not the isolation boundary.
+// Dashboard data for the mobile app: the four stat cards only. Reads run
+// with the signed-in user's session, so the database only returns the
+// user's own hospital (migration 20261122000000_mobile_hospital_scope). The
+// explicit hospital filters below are an extra guard, not the isolation
+// boundary.
 //
 // Stat cards mirror the Streamlit dashboards card for card:
 //   * Staff (pages/staff/dashboard.py): Total Patients, Registered Today,
@@ -11,64 +12,22 @@
 //     Pending X-ray requests, Upcoming follow-ups (active, today onward).
 //   * Rad tech (pages/radtech/dashboard.py): Pending X-ray requests,
 //     Awaiting X-ray, X-ray ready, Longest request wait.
-// The lists below the cards: examinations registered today (Asia/Manila,
-// excluding inpatient ward rounds) and follow-ups dated today.
 
 import { supabase } from "./supabase";
 import { manilaDate, manilaDayRange } from "./time";
-import { formatWait, waitingMinutes } from "./flow";
-import {
-  isActiveAppointment,
-  sortAppointments,
-  toAppointment,
-  toExamination,
-} from "./today";
-import type { TodayAppointment, TodayExamination } from "./today";
-
-export { isActiveAppointment };
-export type { TodayAppointment, TodayExamination };
+import { ACTIVE_APPOINTMENT_STATUSES, formatWait, waitingMinutes } from "./flow";
 
 export type MobileRole = "staff" | "radiologist" | "radiologic_technologist";
-
-export const EXCLUDED_EXAM_TYPE = "Inpatient Round";
 
 export type StatCard = { key: string; label: string; value: string; hint: string; icon: string };
 
 export type DashboardData = {
   day: string;
   stats: StatCard[];
-  examinations: TodayExamination[];
-  appointments: TodayAppointment[];
 };
 
 function fail(what: string, error: { message?: string } | null): never {
   throw new Error(`Could not load ${what}${error?.message ? `: ${error.message}` : ""}`);
-}
-
-export async function fetchTodayExaminations(hospitalId: string, now: Date = new Date()): Promise<TodayExamination[]> {
-  const { start, end } = manilaDayRange(manilaDate(now));
-  const { data, error } = await supabase
-    .from("examinations")
-    .select("examination_id, examination_type, status, time_in, created_at, patients!inner(first_name, last_name, patient_code, hospital_id)")
-    .eq("patients.hospital_id", hospitalId)
-    .gte("created_at", start)
-    .lt("created_at", end)
-    .or(`examination_type.is.null,examination_type.neq."${EXCLUDED_EXAM_TYPE}"`)
-    .order("created_at", { ascending: true });
-
-  if (error) fail("today's examinations", error);
-  return (data ?? []).map(toExamination);
-}
-
-export async function fetchTodayAppointments(hospitalId: string, now: Date = new Date()): Promise<TodayAppointment[]> {
-  const { data, error } = await supabase
-    .from("follow_ups")
-    .select("follow_up_id, follow_up_date, follow_up_time, follow_up_code, status, patients!inner(first_name, last_name, patient_code, hospital_id)")
-    .eq("patients.hospital_id", hospitalId)
-    .eq("follow_up_date", manilaDate(now));
-
-  if (error) fail("today's appointments", error);
-  return sortAppointments((data ?? []).map(toAppointment));
 }
 
 async function countExaminations(hospitalId: string, status: string): Promise<number> {
@@ -125,24 +84,22 @@ async function pendingXrayRequests(hospitalId: string): Promise<{ count: number;
   return { count: count ?? 0, oldest: (data?.[0] as any)?.requested_at ?? null };
 }
 
-async function countUpcomingFollowUps(hospitalId: string, now: Date): Promise<number> {
-  const { count, error } = await supabase
+/** Active follow-ups dated today, or (onward) from today on. */
+async function countFollowUps(hospitalId: string, now: Date, onward: boolean): Promise<number> {
+  const today = manilaDate(now);
+  let query = supabase
     .from("follow_ups")
     .select("follow_up_id, patients!inner(hospital_id)", { count: "exact", head: true })
     .eq("patients.hospital_id", hospitalId)
-    .in("status", ["Scheduled", "Rescheduled"])
-    .gte("follow_up_date", manilaDate(now));
+    .in("status", ACTIVE_APPOINTMENT_STATUSES);
+  query = onward ? query.gte("follow_up_date", today) : query.eq("follow_up_date", today);
 
-  if (error) fail("upcoming follow-ups", error);
+  const { count, error } = await query;
+  if (error) fail(onward ? "upcoming follow-ups" : "today's follow-ups", error);
   return count ?? 0;
 }
 
 export async function loadDashboardData(role: MobileRole, hospitalId: string, now: Date = new Date()): Promise<DashboardData> {
-  const [examinations, appointments] = await Promise.all([
-    fetchTodayExaminations(hospitalId, now),
-    fetchTodayAppointments(hospitalId, now),
-  ]);
-
   let stats: StatCard[];
 
   if (role === "radiologist") {
@@ -150,7 +107,7 @@ export async function loadDashboardData(role: MobileRole, hospitalId: string, no
       countPatientsToReview(hospitalId),
       countExaminations(hospitalId, "Pending"),
       pendingXrayRequests(hospitalId),
-      countUpcomingFollowUps(hospitalId, now),
+      countFollowUps(hospitalId, now, true),
     ]);
     stats = [
       { key: "to_review", label: "Patients to review", value: String(toReview), hint: "With X-ray ready for review", icon: "person-circle-outline" },
@@ -171,12 +128,12 @@ export async function loadDashboardData(role: MobileRole, hospitalId: string, no
       { key: "wait", label: "Longest request wait", value: formatWait(waitingMinutes(requests.oldest, now)), hint: "Oldest pending request", icon: "hourglass-outline" },
     ];
   } else {
-    const [total, registered, pending] = await Promise.all([
+    const [total, registered, pending, followUpsToday] = await Promise.all([
       countPatients(hospitalId),
       countPatients(hospitalId, now),
       countExaminations(hospitalId, "Pending"),
+      countFollowUps(hospitalId, now, false),
     ]);
-    const followUpsToday = appointments.filter((a) => isActiveAppointment(a.status)).length;
     stats = [
       { key: "total", label: "Total patients", value: String(total), hint: "Registered at your hospital", icon: "people-outline" },
       { key: "registered", label: "Registered today", value: String(registered), hint: "New patients today", icon: "person-add-outline" },
@@ -185,5 +142,5 @@ export async function loadDashboardData(role: MobileRole, hospitalId: string, no
     ];
   }
 
-  return { day: manilaDate(now), stats, examinations, appointments };
+  return { day: manilaDate(now), stats };
 }

@@ -1,6 +1,6 @@
-// Schedule tab (read-only): follow-up appointments as a Day / Week / Month
-// calendar, and the day's patient flow as role queues. Auto-refreshes every
-// 30 seconds while the screen is focused; pull down to refresh manually.
+// Schedule tab (read-only): the day's patient flow as role queues, and
+// follow-up appointments as a Day / Week / Month calendar. Auto-refreshes
+// every 30 seconds while the screen is focused; pull down to refresh.
 
 import { useCallback, useRef, useState } from "react";
 import {
@@ -38,9 +38,7 @@ import {
   appointmentDisplayStatus,
   buildFlowBoard,
   formatWait,
-  nextRole,
   progressSteps,
-  stageCounts,
   stageLabel,
   waitingMinutes,
   waitingSince,
@@ -51,7 +49,7 @@ import type { ScheduleAppointment } from "../lib/schedule";
 
 const REFRESH_MS = 30_000;
 
-type Section = "appointments" | "flow";
+type Section = "flow" | "appointments";
 type CalendarMode = "day" | "week" | "month";
 type IconName = React.ComponentProps<typeof Ionicons>["name"];
 
@@ -75,7 +73,7 @@ const LANE_TONES: Record<FlowLane, { bg: string; fg: string; icon: IconName }> =
 const STEP_COLORS: Record<StepState, string> = {
   done: "#2563eb",
   current: "#f59e0b",
-  skipped: "#cbd5e1",
+  skipped: "#e2e8f0",
   todo: "#e2e8f0",
   cancelled: "#94a3b8",
 };
@@ -91,7 +89,6 @@ export default function Schedule() {
   const [today, setToday] = useState(() => manilaDate());
   const [anchor, setAnchor] = useState(() => manilaDate());
   const [flowDay, setFlowDay] = useState(() => manilaDate());
-  const [laneFilter, setLaneFilter] = useState<FlowLane | null>(null);
 
   const [appointments, setAppointments] = useState<ScheduleAppointment[]>([]);
   const [flow, setFlow] = useState<{ exams: FlowExam[]; arrivals: FlowArrival[] } | null>(null);
@@ -158,7 +155,7 @@ export default function Schedule() {
     } catch (err) {
       if (stale()) return;
       console.error("Schedule error:", err);
-      setError("Some schedule information could not be loaded. Pull down to try again.");
+      setError("Couldn't load the schedule. Pull down to try again.");
     } finally {
       if (!stale()) {
         setLoading(false);
@@ -192,30 +189,25 @@ export default function Schedule() {
       contentContainerStyle={styles.content}
       refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => void load(true)} colors={["#2563eb"]} tintColor="#2563eb" />}
     >
-      <Text style={styles.eyebrow}>SCHEDULE</Text>
-      <Text style={styles.title}>{section === "flow" ? "Patient Flow" : "Appointments"}</Text>
-      <Text style={styles.subtitle}>
-        {section === "flow"
-          ? "Where each patient is in the visit, by role. Read-only."
-          : "Follow-up appointments. Read-only; manage them in LungSight web."}
-      </Text>
+      <View style={styles.headerRow}>
+        <Text style={styles.title}>Schedule</Text>
+        {updatedAt ? (
+          <View style={styles.live}>
+            <View style={styles.liveDot} />
+            <Text style={styles.liveText}>{formatManilaTime(updatedAt)}</Text>
+          </View>
+        ) : null}
+      </View>
 
       <Segmented
         options={[{ key: "flow", label: "Patient Flow" }, { key: "appointments", label: "Appointments" }]}
         value={section}
-        onChange={(key) => { setSection(key as Section); setLaneFilter(null); }}
+        onChange={(key) => setSection(key as Section)}
       />
-
-      <View style={styles.updatedRow}>
-        <Ionicons name="sync-outline" size={13} color="#64748b" />
-        <Text style={styles.updatedText}>
-          {updatedAt ? `Updated ${formatManilaTime(updatedAt)} · refreshes every 30 seconds` : "Refreshes every 30 seconds"}
-        </Text>
-      </View>
 
       {error ? (
         <View style={styles.errorBanner}>
-          <Ionicons name="warning-outline" size={18} color="#b45309" />
+          <Ionicons name="warning-outline" size={16} color="#b45309" />
           <Text style={styles.errorText}>{error}</Text>
         </View>
       ) : null}
@@ -237,8 +229,6 @@ export default function Schedule() {
           role={role}
           flow={flow}
           now={now}
-          laneFilter={laneFilter}
-          onLaneFilter={setLaneFilter}
           onDay={(day) => { setFlow(null); setFlowDay(day); }}
         />
       )}
@@ -285,15 +275,13 @@ function DateNav({ label, onPrev, onNext, onToday, showToday }: {
       <TouchableOpacity accessibilityLabel="Previous" style={styles.navButton} onPress={onPrev}>
         <Ionicons name="chevron-back" size={18} color="#0f172a" />
       </TouchableOpacity>
-      <Text style={styles.dateLabel} numberOfLines={1}>{label}</Text>
+      <TouchableOpacity accessibilityLabel="Go to today" style={styles.dateCenter} onPress={onToday} disabled={!showToday}>
+        <Text style={styles.dateLabel} numberOfLines={1}>{label}</Text>
+        {showToday ? <Text style={styles.todayLink}>Back to today</Text> : null}
+      </TouchableOpacity>
       <TouchableOpacity accessibilityLabel="Next" style={styles.navButton} onPress={onNext}>
         <Ionicons name="chevron-forward" size={18} color="#0f172a" />
       </TouchableOpacity>
-      {showToday ? (
-        <TouchableOpacity style={styles.todayButton} onPress={onToday}>
-          <Text style={styles.todayText}>Today</Text>
-        </TouchableOpacity>
-      ) : null}
     </View>
   );
 }
@@ -308,9 +296,103 @@ function StatusPill({ status }: { status: string }) {
 }
 
 function Empty({ text }: { text: string }) {
+  return <Text style={styles.empty}>{text}</Text>;
+}
+
+// ------------------------------------------------------------ patient flow
+
+function FlowView({ day, today, role, flow, now, onDay }: {
+  day: string;
+  today: string;
+  role: ViewerRole | null;
+  flow: { exams: FlowExam[]; arrivals: FlowArrival[] } | null;
+  now: Date;
+  onDay: (day: string) => void;
+}) {
+  const nav = (
+    <DateNav
+      label={day === today ? "Today" : formatDayShort(day)}
+      onPrev={() => onDay(addDays(day, -1))}
+      onNext={() => onDay(addDays(day, 1))}
+      onToday={() => onDay(today)}
+      showToday={day !== today}
+    />
+  );
+
+  if (!flow || !role) {
+    return <View>{nav}<ActivityIndicator style={styles.spinner} color="#2563eb" /></View>;
+  }
+
+  // Your own queue always shows; other queues only when they have patients.
+  const lanes = buildFlowBoard(flow.exams, flow.arrivals, role)
+    .filter((lane) => lane.mine || lane.exams.length + lane.arrivals.length > 0);
+
   return (
-    <View style={styles.emptyCard}>
-      <Text style={styles.emptyText}>{text}</Text>
+    <View>
+      {nav}
+      {lanes.map((lane) => <Lane key={lane.lane} lane={lane} now={now} />)}
+    </View>
+  );
+}
+
+function Lane({ lane, now }: { lane: LaneView; now: Date }) {
+  const tone = LANE_TONES[lane.lane];
+  const count = lane.exams.length + lane.arrivals.length;
+
+  return (
+    <View style={[styles.lane, lane.mine && { borderColor: tone.fg }]}>
+      <View style={styles.laneHeader}>
+        <View style={[styles.laneIcon, { backgroundColor: tone.bg }]}>
+          <Ionicons name={tone.icon} size={16} color={tone.fg} />
+        </View>
+        <Text style={styles.laneTitle}>{lane.title}</Text>
+        {lane.mine ? <Text style={[styles.mineTag, { color: tone.fg }]}>You</Text> : null}
+        <View style={[styles.countBadge, { backgroundColor: tone.bg }]}>
+          <Text style={[styles.countText, { color: tone.fg }]}>{count}</Text>
+        </View>
+      </View>
+
+      {count === 0 ? <Text style={styles.laneEmpty}>Nobody waiting.</Text> : null}
+      {lane.arrivals.map((a) => <ArrivalRow key={a.id} arrival={a} />)}
+      {lane.exams.map((e) => <ExamRow key={e.id} exam={e} now={now} />)}
+    </View>
+  );
+}
+
+function ArrivalRow({ arrival }: { arrival: FlowArrival }) {
+  return (
+    <View style={styles.item}>
+      <View style={styles.itemTop}>
+        <Text style={styles.name} numberOfLines={1}>{arrival.patientName}</Text>
+        <Text style={styles.side}>{formatTimeOfDay(arrival.time)}</Text>
+      </View>
+      <Text style={styles.stage}>Follow-up · not checked in</Text>
+    </View>
+  );
+}
+
+function ExamRow({ exam, now }: { exam: FlowExam; now: Date }) {
+  const steps = progressSteps(exam);
+  const wait = waitingMinutes(waitingSince(exam), now);
+
+  return (
+    <View style={styles.item}>
+      <View style={styles.itemTop}>
+        <Text style={styles.name} numberOfLines={1}>{exam.patientName}</Text>
+        {wait !== null ? <Text style={styles.side}>{formatWait(wait)}</Text> : null}
+      </View>
+      <View style={styles.bar}>
+        {steps.map((step) => (
+          <View
+            key={step.key}
+            style={[styles.barSegment, { backgroundColor: STEP_COLORS[step.state] }]}
+          />
+        ))}
+      </View>
+      <Text style={styles.stage} numberOfLines={1}>
+        {stageLabel(exam)}
+        {exam.carriedOver ? " · from an earlier day" : ""}
+      </Text>
     </View>
   );
 }
@@ -335,7 +417,12 @@ function AppointmentsView({ mode, anchor, today, appointments, onMode, onAnchor,
     else onAnchor(shiftDayByMonth(anchor, direction));
   };
 
-  const label = mode === "day" ? formatDayLong(anchor) : mode === "week" ? formatWeekRange(anchor) : formatMonth(year, month);
+  const label = mode === "day"
+    ? (anchor === today ? "Today" : formatDayShort(anchor))
+    : mode === "week" ? formatWeekRange(anchor) : formatMonth(year, month);
+  const showToday = mode === "day" ? anchor !== today
+    : mode === "week" ? !weekDays(anchor).includes(today)
+      : yearMonthOf(today).year !== year || yearMonthOf(today).month !== month;
 
   return (
     <View>
@@ -344,13 +431,7 @@ function AppointmentsView({ mode, anchor, today, appointments, onMode, onAnchor,
         value={mode}
         onChange={(key) => onMode(key as CalendarMode)}
       />
-      <DateNav
-        label={label}
-        onPrev={() => step(-1)}
-        onNext={() => step(1)}
-        onToday={() => onAnchor(today)}
-        showToday={anchor !== today}
-      />
+      <DateNav label={label} onPrev={() => step(-1)} onNext={() => step(1)} onToday={() => onAnchor(today)} showToday={showToday} />
 
       {mode === "day" ? (
         <DayList appointments={byDay[anchor] ?? []} />
@@ -363,29 +444,21 @@ function AppointmentsView({ mode, anchor, today, appointments, onMode, onAnchor,
   );
 }
 
-function AppointmentCard({ appointment }: { appointment: ScheduleAppointment }) {
+function AppointmentRow({ appointment }: { appointment: ScheduleAppointment }) {
   const status = appointmentDisplayStatus(appointment.status, appointment.arrived);
   const muted = status === "Cancelled" || status === "Missed";
   return (
-    <View style={[styles.rowCard, muted && styles.muted60]}>
-      <View style={styles.timeBox}>
-        <Ionicons name="time-outline" size={14} color="#2563eb" />
-        <Text style={styles.timeText}>{formatTimeOfDay(appointment.time)}</Text>
-      </View>
-      <View style={styles.rowBody}>
-        <Text style={styles.rowTitle} numberOfLines={1}>{appointment.patientName}</Text>
-        <Text style={styles.rowMeta} numberOfLines={1}>
-          {[appointment.patientCode, appointment.code].filter(Boolean).join(" · ") || "Follow-up appointment"}
-        </Text>
-      </View>
+    <View style={[styles.apptRow, muted && styles.faded]}>
+      <Text style={styles.apptTime}>{formatTimeOfDay(appointment.time)}</Text>
+      <Text style={styles.apptName} numberOfLines={1}>{appointment.patientName}</Text>
       <StatusPill status={status} />
     </View>
   );
 }
 
 function DayList({ appointments }: { appointments: ScheduleAppointment[] }) {
-  if (appointments.length === 0) return <Empty text="No appointments on this day." />;
-  return <>{appointments.map((a) => <AppointmentCard key={a.id} appointment={a} />)}</>;
+  if (appointments.length === 0) return <Empty text="No appointments." />;
+  return <View style={styles.card}>{appointments.map((a) => <AppointmentRow key={a.id} appointment={a} />)}</View>;
 }
 
 function WeekView({ anchor, today, byDay, onOpenDay }: {
@@ -402,13 +475,12 @@ function WeekView({ anchor, today, byDay, onOpenDay }: {
       <View style={styles.weekStrip}>
         {days.map((day, i) => {
           const count = byDay[day]?.length ?? 0;
+          const isToday = day === today;
           return (
-            <TouchableOpacity key={day} style={[styles.weekCell, day === today && styles.weekCellToday]} onPress={() => onOpenDay(day)}>
-              <Text style={styles.weekDayName}>{WEEKDAY_SHORT[i]}</Text>
-              <Text style={[styles.weekDayNum, day === today && styles.todayNum]}>{dayOfMonth(day)}</Text>
-              <View style={[styles.countDot, count === 0 && styles.countDotEmpty]}>
-                <Text style={[styles.countDotText, count === 0 && styles.countDotTextEmpty]}>{count}</Text>
-              </View>
+            <TouchableOpacity key={day} style={[styles.weekCell, isToday && styles.weekCellToday]} onPress={() => onOpenDay(day)}>
+              <Text style={[styles.weekDayName, isToday && styles.onBlue]}>{WEEKDAY_SHORT[i].slice(0, 1)}</Text>
+              <Text style={[styles.weekDayNum, isToday && styles.onBlue]}>{dayOfMonth(day)}</Text>
+              <View style={[styles.weekDot, count === 0 && styles.hidden, isToday && styles.weekDotOnBlue]} />
             </TouchableOpacity>
           );
         })}
@@ -419,8 +491,8 @@ function WeekView({ anchor, today, byDay, onOpenDay }: {
         if (rows.length === 0) return null;
         return (
           <View key={day}>
-            <Text style={styles.groupHeader}>{formatDayShort(day)}{day === today ? " · Today" : ""} ({rows.length})</Text>
-            {rows.map((a) => <AppointmentCard key={a.id} appointment={a} />)}
+            <Text style={styles.groupHeader}>{day === today ? "Today" : formatDayShort(day)}</Text>
+            <View style={styles.card}>{rows.map((a) => <AppointmentRow key={a.id} appointment={a} />)}</View>
           </View>
         );
       })}
@@ -437,196 +509,33 @@ function MonthView({ year, month, today, byDay, onOpenDay }: {
 }) {
   const grid = monthGrid(year, month);
   return (
-    <View style={styles.monthCard}>
+    <View style={styles.card}>
       <View style={styles.monthRow}>
-        {WEEKDAY_SHORT.map((name) => <Text key={name} style={styles.monthHead}>{name}</Text>)}
+        {WEEKDAY_SHORT.map((name) => <Text key={name} style={styles.monthHead}>{name.slice(0, 1)}</Text>)}
       </View>
       {grid.map((row) => (
         <View key={row[0].day} style={styles.monthRow}>
           {row.map((cell) => {
             const count = byDay[cell.day]?.length ?? 0;
+            const isToday = cell.day === today;
             return (
               <TouchableOpacity
                 key={cell.day}
                 accessibilityLabel={`${formatDayLong(cell.day)}, ${count} appointments`}
-                style={[styles.monthCell, cell.day === today && styles.monthCellToday]}
+                style={styles.monthCell}
                 onPress={() => onOpenDay(cell.day)}
               >
-                <Text style={[styles.monthNum, !cell.inMonth && styles.monthNumOut, cell.day === today && styles.todayNum]}>
-                  {dayOfMonth(cell.day)}
-                </Text>
-                {count > 0 ? (
-                  <View style={styles.monthBadge}><Text style={styles.monthBadgeText}>{count}</Text></View>
-                ) : null}
+                <View style={[styles.monthNumWrap, isToday && styles.monthNumToday]}>
+                  <Text style={[styles.monthNum, !cell.inMonth && styles.monthNumOut, isToday && styles.onBlue]}>
+                    {dayOfMonth(cell.day)}
+                  </Text>
+                </View>
+                {count > 0 ? <Text style={[styles.monthCount, !cell.inMonth && styles.monthNumOut]}>{count}</Text> : null}
               </TouchableOpacity>
             );
           })}
         </View>
       ))}
-      <Text style={styles.caption}>Tap a day to see its appointments.</Text>
-    </View>
-  );
-}
-
-// ------------------------------------------------------------ patient flow
-
-function FlowView({ day, today, role, flow, now, laneFilter, onLaneFilter, onDay }: {
-  day: string;
-  today: string;
-  role: ViewerRole | null;
-  flow: { exams: FlowExam[]; arrivals: FlowArrival[] } | null;
-  now: Date;
-  laneFilter: FlowLane | null;
-  onLaneFilter: (lane: FlowLane | null) => void;
-  onDay: (day: string) => void;
-}) {
-  const nav = (
-    <DateNav
-      label={day === today ? `Today · ${formatDayShort(day)}` : formatDayLong(day)}
-      onPrev={() => onDay(addDays(day, -1))}
-      onNext={() => onDay(addDays(day, 1))}
-      onToday={() => onDay(today)}
-      showToday={day !== today}
-    />
-  );
-
-  if (!flow || !role) {
-    return <View>{nav}<ActivityIndicator style={{ marginTop: 24 }} color="#2563eb" /></View>;
-  }
-
-  const lanes = buildFlowBoard(flow.exams, flow.arrivals, role);
-  const counts = stageCounts(flow.exams, flow.arrivals);
-  const shown = laneFilter ? lanes.filter((l) => l.lane === laneFilter) : lanes;
-
-  return (
-    <View>
-      {nav}
-      {day !== today ? (
-        <Text style={styles.caption}>
-          Showing examinations registered on this day with their current stage. Unfinished patients from earlier days appear on today's board.
-        </Text>
-      ) : null}
-
-      <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.chipBar}>
-        <TouchableOpacity style={[styles.chip, !laneFilter && styles.chipActive]} onPress={() => onLaneFilter(null)}>
-          <Text style={[styles.chipText, !laneFilter && styles.chipTextActive]}>All</Text>
-        </TouchableOpacity>
-        {counts.map((c) => {
-          const active = laneFilter === c.lane;
-          return (
-            <TouchableOpacity
-              key={c.label}
-              style={[styles.chip, active && styles.chipActive]}
-              onPress={() => onLaneFilter(active ? null : c.lane)}
-            >
-              <Text style={[styles.chipText, active && styles.chipTextActive]}>{c.label} {c.count}</Text>
-            </TouchableOpacity>
-          );
-        })}
-      </ScrollView>
-
-      {shown.map((lane) => <Lane key={lane.lane} lane={lane} now={now} />)}
-
-      <View style={styles.infoCard}>
-        <Ionicons name="information-circle-outline" size={18} color="#2563eb" />
-        <Text style={styles.infoText}>
-          Shows workflow stage only, not diagnoses or AI results. "Waiting" for X-ray-ready patients is counted from the
-          examination's last update.
-        </Text>
-      </View>
-    </View>
-  );
-}
-
-function Lane({ lane, now }: { lane: LaneView; now: Date }) {
-  const tone = LANE_TONES[lane.lane];
-  const count = lane.lane === "staff" ? lane.arrivals.length : lane.exams.length;
-
-  return (
-    <View style={[styles.lane, lane.mine && styles.laneMine]}>
-      <View style={styles.laneHeader}>
-        <View style={[styles.laneIcon, { backgroundColor: tone.bg }]}>
-          <Ionicons name={tone.icon} size={18} color={tone.fg} />
-        </View>
-        <View style={styles.rowBody}>
-          <View style={styles.laneTitleRow}>
-            <Text style={[styles.laneRole, { color: tone.fg }]}>{lane.role.toUpperCase()}</Text>
-            {lane.mine ? <Text style={styles.mineTag}>YOUR QUEUE</Text> : null}
-          </View>
-          <Text style={styles.laneTitle}>{lane.title}</Text>
-          <Text style={styles.rowMeta}>{lane.subtitle}</Text>
-        </View>
-        <View style={[styles.countBadge, { backgroundColor: tone.bg }]}>
-          <Text style={[styles.countText, { color: tone.fg }]}>{count}</Text>
-        </View>
-      </View>
-
-      {lane.breakdown.length > 0 ? (
-        <Text style={styles.breakdown}>{lane.breakdown.map((b) => `${b.label} ${b.count}`).join(" · ")}</Text>
-      ) : null}
-
-      {count === 0 ? (
-        <Text style={styles.laneEmpty}>No patients here.</Text>
-      ) : lane.lane === "staff" ? (
-        lane.arrivals.map((a) => <ArrivalCard key={a.id} arrival={a} />)
-      ) : (
-        lane.exams.map((e) => <ExamCard key={e.id} exam={e} now={now} />)
-      )}
-    </View>
-  );
-}
-
-function ArrivalCard({ arrival }: { arrival: FlowArrival }) {
-  return (
-    <View style={styles.flowCard}>
-      <View style={styles.flowTop}>
-        <Text style={styles.rowTitle} numberOfLines={1}>{arrival.patientName}</Text>
-        <Text style={styles.flowTime}>{formatTimeOfDay(arrival.time)}</Text>
-      </View>
-      <Text style={styles.rowMeta} numberOfLines={1}>
-        {[arrival.patientCode, arrival.code, "Follow-up appointment"].filter(Boolean).join(" · ")}
-      </Text>
-      <Text style={styles.nowLine}>Now: not yet checked in · Staff registers on arrival</Text>
-    </View>
-  );
-}
-
-function ExamCard({ exam, now }: { exam: FlowExam; now: Date }) {
-  const steps = progressSteps(exam);
-  const who = nextRole(exam.status);
-  const wait = waitingMinutes(waitingSince(exam), now);
-
-  return (
-    <View style={styles.flowCard}>
-      <View style={styles.flowTop}>
-        <Text style={styles.rowTitle} numberOfLines={1}>{exam.patientName}</Text>
-        <Text style={styles.flowTime}>in {formatManilaTime(exam.timeIn ?? exam.createdAt)}</Text>
-      </View>
-      <Text style={styles.rowMeta} numberOfLines={1}>
-        {[exam.patientCode, exam.type].filter(Boolean).join(" · ")}
-        {exam.carriedOver ? " · from an earlier day" : ""}
-      </Text>
-
-      <View style={styles.steps}>
-        {steps.map((step, i) => (
-          <View key={step.key} style={styles.step}>
-            <View style={styles.stepLineRow}>
-              <View style={[styles.stepLine, { backgroundColor: i === 0 ? "transparent" : STEP_COLORS[steps[i - 1].state === "todo" ? "todo" : step.state] }]} />
-              <View style={[styles.stepDot, { backgroundColor: STEP_COLORS[step.state] }, step.state === "current" && styles.stepDotCurrent]} />
-              <View style={[styles.stepLine, { backgroundColor: i === steps.length - 1 ? "transparent" : STEP_COLORS[steps[i + 1].state === "todo" ? "todo" : steps[i + 1].state] }]} />
-            </View>
-            <Text style={[styles.stepLabel, step.state === "current" && styles.stepLabelCurrent, step.state === "skipped" && styles.stepLabelSkipped]}>
-              {step.state === "skipped" && step.key === "xray" ? "No X-ray" : step.label}
-            </Text>
-          </View>
-        ))}
-      </View>
-
-      <Text style={styles.nowLine}>
-        {who ? `Now: ${stageLabel(exam)} · ${who}` : stageLabel(exam)}
-        {wait !== null ? ` · waiting ${formatWait(wait)}` : ""}
-        {exam.followUpDate ? ` · follow-up ${formatDayShort(exam.followUpDate)}` : ""}
-      </Text>
     </View>
   );
 }
@@ -638,112 +547,76 @@ const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: "#f8fafc" },
   content: { padding: 20, paddingTop: 56, paddingBottom: 32 },
   muted: { marginTop: 10, fontSize: 14, color: "#64748b" },
-  muted60: { opacity: 0.6 },
-  eyebrow: { fontSize: 11, fontWeight: "800", letterSpacing: 1.5, color: "#2563eb" },
-  title: { fontSize: 25, fontWeight: "800", color: "#0f172a", marginTop: 6 },
-  subtitle: { fontSize: 13, color: "#64748b", marginTop: 5, marginBottom: 14 },
-  caption: { fontSize: 11, color: "#64748b", marginTop: 4, marginBottom: 8 },
+  spinner: { marginTop: 24 },
+  faded: { opacity: 0.5 },
+  hidden: { opacity: 0 },
+  onBlue: { color: "#ffffff" },
 
-  segmented: { flexDirection: "row", backgroundColor: "#e2e8f0", borderRadius: 12, padding: 3, marginBottom: 10 },
+  headerRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginBottom: 14 },
+  title: { fontSize: 26, fontWeight: "800", color: "#0f172a" },
+  live: { flexDirection: "row", alignItems: "center", gap: 6 },
+  liveDot: { width: 7, height: 7, borderRadius: 4, backgroundColor: "#22c55e" },
+  liveText: { fontSize: 11, color: "#64748b" },
+
+  segmented: { flexDirection: "row", backgroundColor: "#e2e8f0", borderRadius: 12, padding: 3, marginBottom: 12 },
   segment: { flex: 1, paddingVertical: 8, borderRadius: 10, alignItems: "center" },
   segmentActive: { backgroundColor: "#ffffff" },
   segmentText: { fontSize: 13, fontWeight: "700", color: "#64748b" },
   segmentTextActive: { color: "#0f172a" },
 
-  updatedRow: { flexDirection: "row", alignItems: "center", gap: 5, marginBottom: 10 },
-  updatedText: { fontSize: 11, color: "#64748b" },
-
   errorBanner: {
     flexDirection: "row", alignItems: "center", gap: 8, backgroundColor: "#fffbeb",
-    borderColor: "#fde68a", borderWidth: 1, borderRadius: 12, padding: 12, marginBottom: 10,
+    borderRadius: 12, padding: 10, marginBottom: 12,
   },
   errorText: { flex: 1, fontSize: 12, color: "#92400e" },
 
-  dateNav: { flexDirection: "row", alignItems: "center", gap: 8, marginBottom: 10 },
-  navButton: {
-    width: 36, height: 36, borderRadius: 10, backgroundColor: "#ffffff", borderWidth: 1,
-    borderColor: "#e2e8f0", alignItems: "center", justifyContent: "center",
-  },
-  dateLabel: { flex: 1, fontSize: 14, fontWeight: "800", color: "#0f172a", textAlign: "center" },
-  todayButton: { paddingHorizontal: 10, paddingVertical: 8, borderRadius: 10, backgroundColor: "#dbeafe" },
-  todayText: { fontSize: 12, fontWeight: "800", color: "#1d4ed8" },
+  dateNav: { flexDirection: "row", alignItems: "center", gap: 8, marginBottom: 14 },
+  navButton: { width: 36, height: 36, borderRadius: 18, alignItems: "center", justifyContent: "center", backgroundColor: "#ffffff" },
+  dateCenter: { flex: 1, alignItems: "center" },
+  dateLabel: { fontSize: 16, fontWeight: "800", color: "#0f172a" },
+  todayLink: { fontSize: 11, fontWeight: "700", color: "#2563eb", marginTop: 2 },
 
-  rowCard: {
-    flexDirection: "row", alignItems: "center", gap: 12, backgroundColor: "#ffffff", borderRadius: 14,
-    borderWidth: 1, borderColor: "#edf2f7", padding: 12, marginBottom: 8,
-  },
-  timeBox: { width: 74, alignItems: "center", gap: 3, paddingVertical: 6, borderRadius: 10, backgroundColor: "#eff6ff" },
-  timeText: { fontSize: 11, fontWeight: "700", color: "#1e3a8a", textAlign: "center" },
-  rowBody: { flex: 1, minWidth: 0 },
-  rowTitle: { flexShrink: 1, fontSize: 14, fontWeight: "700", color: "#0f172a" },
-  rowMeta: { fontSize: 12, color: "#64748b", marginTop: 2 },
-  pill: { borderRadius: 999, paddingHorizontal: 9, paddingVertical: 4 },
-  pillText: { fontSize: 10, fontWeight: "800" },
-  emptyCard: {
-    backgroundColor: "#ffffff", borderRadius: 14, borderWidth: 1, borderStyle: "dashed",
-    borderColor: "#cbd5e1", padding: 16, marginBottom: 8,
-  },
-  emptyText: { fontSize: 13, color: "#64748b", textAlign: "center" },
-  groupHeader: { fontSize: 13, fontWeight: "800", color: "#334155", marginTop: 12, marginBottom: 6 },
+  empty: { fontSize: 13, color: "#94a3b8", textAlign: "center", paddingVertical: 24 },
+  card: { backgroundColor: "#ffffff", borderRadius: 16, paddingHorizontal: 14, paddingVertical: 4, marginBottom: 10 },
 
-  weekStrip: { flexDirection: "row", justifyContent: "space-between", marginBottom: 6 },
-  weekCell: {
-    width: "13.4%", alignItems: "center", paddingVertical: 8, borderRadius: 12,
-    backgroundColor: "#ffffff", borderWidth: 1, borderColor: "#edf2f7",
-  },
-  weekCellToday: { borderColor: "#2563eb" },
-  weekDayName: { fontSize: 10, color: "#64748b", fontWeight: "700" },
-  weekDayNum: { fontSize: 16, fontWeight: "800", color: "#0f172a", marginTop: 2 },
-  todayNum: { color: "#2563eb" },
-  countDot: { marginTop: 4, minWidth: 20, height: 20, borderRadius: 10, backgroundColor: "#2563eb", alignItems: "center", justifyContent: "center", paddingHorizontal: 4 },
-  countDotEmpty: { backgroundColor: "#f1f5f9" },
-  countDotText: { fontSize: 10, fontWeight: "800", color: "#ffffff" },
-  countDotTextEmpty: { color: "#94a3b8" },
-
-  monthCard: { backgroundColor: "#ffffff", borderRadius: 16, borderWidth: 1, borderColor: "#edf2f7", padding: 8 },
-  monthRow: { flexDirection: "row" },
-  monthHead: { flex: 1, textAlign: "center", fontSize: 10, fontWeight: "800", color: "#64748b", paddingVertical: 6 },
-  monthCell: { flex: 1, aspectRatio: 1, alignItems: "center", justifyContent: "flex-start", paddingTop: 6, borderRadius: 10 },
-  monthCellToday: { backgroundColor: "#eff6ff" },
-  monthNum: { fontSize: 13, fontWeight: "700", color: "#0f172a" },
-  monthNumOut: { color: "#cbd5e1" },
-  monthBadge: { marginTop: 3, minWidth: 18, height: 18, borderRadius: 9, backgroundColor: "#2563eb", alignItems: "center", justifyContent: "center", paddingHorizontal: 4 },
-  monthBadgeText: { fontSize: 10, fontWeight: "800", color: "#ffffff" },
-
-  chipBar: { flexGrow: 0, marginBottom: 12 },
-  chip: { paddingHorizontal: 12, paddingVertical: 7, borderRadius: 999, backgroundColor: "#ffffff", borderWidth: 1, borderColor: "#e2e8f0", marginRight: 8 },
-  chipActive: { backgroundColor: "#2563eb", borderColor: "#2563eb" },
-  chipText: { fontSize: 12, fontWeight: "700", color: "#334155" },
-  chipTextActive: { color: "#ffffff" },
-
-  lane: { backgroundColor: "#ffffff", borderRadius: 16, borderWidth: 1, borderColor: "#edf2f7", padding: 12, marginBottom: 12 },
-  laneMine: { borderColor: "#2563eb", borderWidth: 2 },
+  lane: { backgroundColor: "#ffffff", borderRadius: 16, borderWidth: 1.5, borderColor: "transparent", paddingHorizontal: 14, paddingVertical: 12, marginBottom: 12 },
   laneHeader: { flexDirection: "row", alignItems: "center", gap: 10 },
-  laneIcon: { width: 36, height: 36, borderRadius: 11, alignItems: "center", justifyContent: "center" },
-  laneTitleRow: { flexDirection: "row", alignItems: "center", gap: 6 },
-  laneRole: { fontSize: 10, fontWeight: "800", letterSpacing: 1 },
-  mineTag: { fontSize: 9, fontWeight: "800", color: "#ffffff", backgroundColor: "#2563eb", borderRadius: 6, paddingHorizontal: 6, paddingVertical: 2, overflow: "hidden" },
-  laneTitle: { fontSize: 15, fontWeight: "800", color: "#0f172a", marginTop: 1 },
-  countBadge: { minWidth: 30, height: 30, borderRadius: 15, paddingHorizontal: 8, alignItems: "center", justifyContent: "center" },
-  countText: { fontSize: 13, fontWeight: "800" },
-  breakdown: { fontSize: 11, color: "#475569", marginTop: 8 },
+  laneIcon: { width: 30, height: 30, borderRadius: 9, alignItems: "center", justifyContent: "center" },
+  laneTitle: { flex: 1, fontSize: 15, fontWeight: "800", color: "#0f172a" },
+  mineTag: { fontSize: 11, fontWeight: "800" },
+  countBadge: { minWidth: 28, height: 24, borderRadius: 12, paddingHorizontal: 8, alignItems: "center", justifyContent: "center" },
+  countText: { fontSize: 12, fontWeight: "800" },
   laneEmpty: { fontSize: 12, color: "#94a3b8", marginTop: 10 },
 
-  flowCard: { borderTopWidth: 1, borderTopColor: "#f1f5f9", paddingTop: 10, marginTop: 10 },
-  flowTop: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 },
-  flowTime: { fontSize: 11, fontWeight: "700", color: "#64748b" },
-  nowLine: { fontSize: 12, color: "#334155", marginTop: 6, fontWeight: "600" },
+  item: { borderTopWidth: 1, borderTopColor: "#f1f5f9", paddingTop: 10, marginTop: 10 },
+  itemTop: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 },
+  name: { flex: 1, fontSize: 14, fontWeight: "700", color: "#0f172a" },
+  side: { fontSize: 12, fontWeight: "700", color: "#64748b" },
+  bar: { flexDirection: "row", gap: 3, marginTop: 8 },
+  barSegment: { flex: 1, height: 5, borderRadius: 3 },
+  stage: { fontSize: 12, color: "#64748b", marginTop: 6 },
 
-  steps: { flexDirection: "row", marginTop: 10 },
-  step: { flex: 1, alignItems: "center" },
-  stepLineRow: { flexDirection: "row", alignItems: "center", width: "100%" },
-  stepLine: { flex: 1, height: 3 },
-  stepDot: { width: 12, height: 12, borderRadius: 6 },
-  stepDotCurrent: { width: 16, height: 16, borderRadius: 8, borderWidth: 3, borderColor: "#fde68a" },
-  stepLabel: { fontSize: 9, color: "#64748b", marginTop: 4, fontWeight: "600" },
-  stepLabelCurrent: { color: "#b45309", fontWeight: "800" },
-  stepLabelSkipped: { color: "#94a3b8", fontStyle: "italic" },
+  apptRow: { flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 10, borderBottomWidth: 1, borderBottomColor: "#f1f5f9" },
+  apptTime: { width: 66, fontSize: 12, fontWeight: "700", color: "#1e3a8a" },
+  apptName: { flex: 1, fontSize: 14, fontWeight: "600", color: "#0f172a" },
+  pill: { borderRadius: 999, paddingHorizontal: 8, paddingVertical: 3 },
+  pillText: { fontSize: 10, fontWeight: "800" },
+  groupHeader: { fontSize: 12, fontWeight: "800", color: "#64748b", marginTop: 6, marginBottom: 6, textTransform: "uppercase", letterSpacing: 0.5 },
 
-  infoCard: { flexDirection: "row", gap: 8, backgroundColor: "#eff6ff", borderRadius: 14, padding: 12, marginTop: 6 },
-  infoText: { flex: 1, fontSize: 11, lineHeight: 16, color: "#475569" },
+  weekStrip: { flexDirection: "row", justifyContent: "space-between", marginBottom: 12 },
+  weekCell: { width: "13.2%", alignItems: "center", paddingVertical: 8, borderRadius: 14, backgroundColor: "#ffffff" },
+  weekCellToday: { backgroundColor: "#2563eb" },
+  weekDayName: { fontSize: 10, color: "#94a3b8", fontWeight: "700" },
+  weekDayNum: { fontSize: 16, fontWeight: "800", color: "#0f172a", marginTop: 2 },
+  weekDot: { width: 5, height: 5, borderRadius: 3, backgroundColor: "#2563eb", marginTop: 4 },
+  weekDotOnBlue: { backgroundColor: "#ffffff" },
+
+  monthRow: { flexDirection: "row" },
+  monthHead: { flex: 1, textAlign: "center", fontSize: 10, fontWeight: "800", color: "#94a3b8", paddingVertical: 8 },
+  monthCell: { flex: 1, height: 50, alignItems: "center", paddingTop: 2 },
+  monthNumWrap: { width: 28, height: 28, borderRadius: 14, alignItems: "center", justifyContent: "center" },
+  monthNumToday: { backgroundColor: "#2563eb" },
+  monthNum: { fontSize: 13, fontWeight: "600", color: "#0f172a" },
+  monthNumOut: { color: "#cbd5e1" },
+  monthCount: { fontSize: 10, fontWeight: "800", color: "#2563eb" },
 });

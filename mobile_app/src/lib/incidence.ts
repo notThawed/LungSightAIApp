@@ -105,27 +105,6 @@ export function clearPopulationCache(): void {
   populationCache.clear();
 }
 
-/** API dataset version shown in Streamlit's "Population source" caption; null if unavailable. */
-export async function fetchPopulationRelease(fetchImpl: FetchLike = fetch as unknown as FetchLike): Promise<string | null> {
-  try {
-    const response = await fetchImpl(`${PSGC_POPULATION_API}/meta`, { headers: { Accept: "application/json" } });
-    if (!response.ok) return null;
-    const payload = (await response.json()) as { data?: { version?: unknown } } | null;
-    const version = payload?.data?.version;
-    return typeof version === "string" && version.trim() ? version.trim() : null;
-  } catch {
-    return null;
-  }
-}
-
-/** Streamlit's "Incidence classification: Low: n | ..." caption. */
-export function classificationCaption(rows: Pick<IncidenceRow, "level">[]): string {
-  const order: IncidenceLevel[] = ["Low", "Moderate", "High", "No cases", "Unavailable"];
-  const counts = new Map<IncidenceLevel, number>();
-  rows.forEach((row) => counts.set(row.level, (counts.get(row.level) ?? 0) + 1));
-  return "Incidence classification: " + order.map((level) => `${level}: ${counts.get(level) ?? 0}`).join(" | ");
-}
-
 export function classifyRelativeIncidence(
   cases: number,
   incidence: number | null,

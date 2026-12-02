@@ -6,11 +6,10 @@ import {
   shiftDayByMonth, startOfWeek, weekDays, weekdayIndex,
 } from "../../mobile_app/src/lib/calendar.ts";
 import {
-  appointmentDisplayStatus, buildFlowBoard, formatWait, laneOf, outcomeLabel, progressSteps, stageCounts, stageLabel,
+  appointmentDisplayStatus, buildFlowBoard, formatWait, laneOf, outcomeLabel, progressSteps, stageLabel,
   waitingMinutes, waitingSince,
 } from "../../mobile_app/src/lib/flow.ts";
 import type { FlowArrival, FlowExam } from "../../mobile_app/src/lib/flow.ts";
-import { classificationCaption, fetchPopulationRelease } from "../../mobile_app/src/lib/incidence.ts";
 
 // ------------------------------------------------------------------ calendar
 
@@ -115,12 +114,13 @@ test("wait formatting matches Streamlit format_wait", () => {
   assert.equal(formatWait(null), "—");
 });
 
-test("board puts the viewer's queue first and sorts by longest wait", () => {
+test("board puts the viewer's queue first, sorts by longest wait, and hides finished patients", () => {
   const exams = [
     exam({ id: "late", status: "Pending", timeIn: "2026-12-02T03:00:00Z" }),
     exam({ id: "early", status: "Pending", timeIn: "2026-12-02T01:00:00Z" }),
     exam({ id: "xr", status: "Awaiting X-Ray", xrayRequestedAt: "2026-12-02T02:00:00Z" }),
     exam({ id: "home", status: "Completed", disposition: "Treated and Sent Home" }),
+    exam({ id: "gone", status: "Cancelled" }),
     exam({ id: "adm", status: "Admitted" }),
   ];
   const arrivals: FlowArrival[] = [
@@ -130,9 +130,11 @@ test("board puts the viewer's queue first and sorts by longest wait", () => {
   ];
 
   const physician = buildFlowBoard(exams, arrivals, "radiologist");
-  assert.deepEqual(physician.map((l) => l.lane), ["physician", "staff", "rad_tech", "inpatient", "done"]);
+  assert.deepEqual(physician.map((l) => l.lane), ["physician", "staff", "rad_tech", "inpatient"]);
   assert.equal(physician[0].mine, true);
   assert.deepEqual(physician[0].exams.map((e) => e.id), ["early", "late"]);
+  const shown = physician.flatMap((l) => l.exams.map((e) => e.id));
+  assert.ok(!shown.includes("home") && !shown.includes("gone"));   // finished patients are not on the board
 
   const radTech = buildFlowBoard(exams, arrivals, "radiologic_technologist");
   assert.equal(radTech[0].lane, "rad_tech");
@@ -141,35 +143,11 @@ test("board puts the viewer's queue first and sorts by longest wait", () => {
   const staff = buildFlowBoard(exams, arrivals, "staff");
   assert.equal(staff[0].lane, "staff");
   assert.deepEqual(staff[0].arrivals.map((a) => a.id), ["A1"]);  // arrived and missed are not "expected"
-  assert.deepEqual(staff.find((l) => l.lane === "done")!.breakdown, [{ label: "Treated and sent home", count: 1 }]);
-
-  const counts = Object.fromEntries(stageCounts(exams, arrivals).map((c) => [c.label, c.count]));
-  assert.deepEqual(counts, {
-    "Expected": 1, "Waiting for physician": 2, "Awaiting X-ray": 1, "Ready for review": 0, "Admitted": 1, "Finished": 1,
-  });
+  assert.deepEqual(staff.find((l) => l.lane === "inpatient")!.exams.map((e) => e.id), ["adm"]);
 });
 
 test("checked-in appointments show as Arrived", () => {
   assert.equal(appointmentDisplayStatus("Scheduled", true), "Arrived");
   assert.equal(appointmentDisplayStatus("Scheduled", false), "Scheduled");
   assert.equal(appointmentDisplayStatus("Completed", true), "Completed");
-});
-
-// ------------------------------------------------------------------ geospatial captions
-
-test("classification caption matches Streamlit's order and wording", () => {
-  const rows = [{ level: "Low" }, { level: "High" }, { level: "Low" }, { level: "Unavailable" }] as const;
-  assert.equal(
-    classificationCaption(rows as any),
-    "Incidence classification: Low: 2 | Moderate: 0 | High: 1 | No cases: 0 | Unavailable: 1",
-  );
-});
-
-test("population release version is read from the API meta, failures give null", async () => {
-  const ok = async () => ({ status: 200, ok: true, json: async () => ({ data: { version: "2025.1" } }) });
-  const bad = async () => ({ status: 500, ok: false, json: async () => ({}) });
-  const thrown = async () => { throw new Error("offline"); };
-  assert.equal(await fetchPopulationRelease(ok), "2025.1");
-  assert.equal(await fetchPopulationRelease(bad), null);
-  assert.equal(await fetchPopulationRelease(thrown as any), null);
 });

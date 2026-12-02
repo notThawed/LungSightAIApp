@@ -51,13 +51,10 @@ export type FlowArrival = {
 
 export type LaneView = {
   lane: FlowLane;
-  role: string;
   title: string;
-  subtitle: string;
   mine: boolean;
   exams: FlowExam[];
   arrivals: FlowArrival[];
-  breakdown: { label: string; count: number }[];
 };
 
 export const ACTIVE_APPOINTMENT_STATUSES = ["Scheduled", "Rescheduled"];
@@ -113,20 +110,6 @@ export function stageLabel(exam: Pick<FlowExam, "status" | "disposition">): stri
       return "Ready for physician review";
     default:
       return outcomeLabel(exam.status, exam.disposition);
-  }
-}
-
-/** Who acts next, for the card's "Now:" line. */
-export function nextRole(status: string | null | undefined): string | null {
-  switch (laneOf(status)) {
-    case "physician":
-      return "Physician";
-    case "rad_tech":
-      return "Rad Tech";
-    case "inpatient":
-      return "Ward";
-    default:
-      return null;
   }
 }
 
@@ -207,13 +190,10 @@ function byLatestUpdate(a: FlowExam, b: FlowExam): number {
   return String(b.updatedAt ?? b.createdAt ?? "").localeCompare(String(a.updatedAt ?? a.createdAt ?? ""));
 }
 
-function countBy(labels: string[]): { label: string; count: number }[] {
-  const counts = new Map<string, number>();
-  labels.forEach((label) => counts.set(label, (counts.get(label) ?? 0) + 1));
-  return [...counts.entries()].map(([label, count]) => ({ label, count }));
-}
-
-/** Role queues for the Flow board; the viewer's own queue comes first. */
+/**
+ * Role queues for the Flow board; the viewer's own queue comes first.
+ * Finished examinations (Completed / Discharged / Cancelled) are not shown.
+ */
 export function buildFlowBoard(exams: FlowExam[], arrivals: FlowArrival[], viewer: ViewerRole): LaneView[] {
   const mine = VIEWER_LANE[viewer];
   const inLane = (lane: FlowLane) => exams.filter((e) => laneOf(e.status) === lane);
@@ -221,54 +201,13 @@ export function buildFlowBoard(exams: FlowExam[], arrivals: FlowArrival[], viewe
     .filter((a) => isActiveAppointment(a.status) && !a.arrived)
     .sort((a, b) => String(a.time ?? "99").localeCompare(String(b.time ?? "99")));
 
-  const physician = inLane("physician").sort(byWaitingLongest);
-  const radTech = inLane("rad_tech").sort(byWaitingLongest);
-  const inpatient = inLane("inpatient").sort(byLatestUpdate);
-  const done = inLane("done").sort(byLatestUpdate);
-
   const lanes: LaneView[] = [
-    {
-      lane: "staff", role: "Staff", title: "Expected arrivals",
-      subtitle: "Follow-up patients not yet checked in", mine: mine === "staff",
-      exams: [], arrivals: expected, breakdown: [],
-    },
-    {
-      lane: "physician", role: "Physician", title: "Physician queue",
-      subtitle: "Waiting for physician, then ready for review", mine: mine === "physician",
-      exams: physician, arrivals: [],
-      breakdown: countBy(physician.map(stageLabel)),
-    },
-    {
-      lane: "rad_tech", role: "Rad Tech", title: "X-ray queue",
-      subtitle: "X-ray ordered, waiting for imaging", mine: mine === "rad_tech",
-      exams: radTech, arrivals: [], breakdown: [],
-    },
-    {
-      lane: "inpatient", role: "Ward", title: "Admitted",
-      subtitle: "Inpatients until discharge", mine: false,
-      exams: inpatient, arrivals: [], breakdown: [],
-    },
-    {
-      lane: "done", role: "Done", title: "Finished",
-      subtitle: "Outcome recorded", mine: false,
-      exams: done, arrivals: [],
-      breakdown: countBy(done.map((e) => outcomeLabel(e.status, e.disposition))),
-    },
+    { lane: "staff", title: "Expected arrivals", mine: mine === "staff", exams: [], arrivals: expected },
+    { lane: "physician", title: "Physician", mine: mine === "physician", exams: inLane("physician").sort(byWaitingLongest), arrivals: [] },
+    { lane: "rad_tech", title: "X-ray", mine: mine === "rad_tech", exams: inLane("rad_tech").sort(byWaitingLongest), arrivals: [] },
+    { lane: "inpatient", title: "Admitted", mine: false, exams: inLane("inpatient").sort(byLatestUpdate), arrivals: [] },
   ];
 
   const own = lanes.find((l) => l.mine);
   return own ? [own, ...lanes.filter((l) => !l.mine)] : lanes;
-}
-
-/** Stage counts for the strip at the top of the board. */
-export function stageCounts(exams: FlowExam[], arrivals: FlowArrival[]): { label: string; count: number; lane: FlowLane }[] {
-  const status = (s: string) => exams.filter((e) => e.status === s).length;
-  return [
-    { label: "Expected", count: arrivals.filter((a) => isActiveAppointment(a.status) && !a.arrived).length, lane: "staff" },
-    { label: "Waiting for physician", count: status("Pending") + status("In Progress"), lane: "physician" },
-    { label: "Awaiting X-ray", count: status("Awaiting X-Ray"), lane: "rad_tech" },
-    { label: "Ready for review", count: status("X-Ray Ready"), lane: "physician" },
-    { label: "Admitted", count: status("Admitted"), lane: "inpatient" },
-    { label: "Finished", count: exams.filter((e) => laneOf(e.status) === "done").length, lane: "done" },
-  ];
 }

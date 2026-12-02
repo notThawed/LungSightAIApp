@@ -15,9 +15,8 @@ import Ionicons from "@expo/vector-icons/Ionicons";
 
 import { supabase } from "../lib/supabase";
 import { getCurrentUserProfile, UserProfile } from "../lib/user";
-import { isActiveAppointment, loadDashboardData } from "../lib/dashboard";
-import type { DashboardData, TodayAppointment, TodayExamination } from "../lib/dashboard";
-import { formatManilaTime, formatTimeOfDay } from "../lib/time";
+import { loadDashboardData } from "../lib/dashboard";
+import type { DashboardData } from "../lib/dashboard";
 
 type DashboardRole = "staff" | "radiologist" | "radiologic_technologist";
 
@@ -212,7 +211,7 @@ export default function Dashboard({ role }: DashboardProps) {
       </View>
 
       <Text style={styles.sectionSubtitle}>
-        Your hospital's activity for today (Philippine time).
+        Live figures for your hospital (Philippine time). See Schedule for patients and appointments.
       </Text>
 
       {dataError ? (
@@ -237,32 +236,6 @@ export default function Dashboard({ role }: DashboardProps) {
               />
             ))}
           </View>
-
-          <SectionTitle
-            title="Today's Appointments"
-            subtitle="Follow-up visits scheduled for today"
-            count={data?.appointments.length ?? 0}
-          />
-          {data && data.appointments.length > 0 ? (
-            data.appointments.map((appointment) => (
-              <AppointmentRow key={appointment.id} appointment={appointment} />
-            ))
-          ) : (
-            <EmptyState text="No appointments scheduled for today." />
-          )}
-
-          <SectionTitle
-            title="Today's Examinations"
-            subtitle="Examinations registered today"
-            count={data?.examinations.length ?? 0}
-          />
-          {data && data.examinations.length > 0 ? (
-            data.examinations.map((examination) => (
-              <ExaminationRow key={examination.id} examination={examination} />
-            ))
-          ) : (
-            <EmptyState text="No examinations registered today yet." />
-          )}
         </>
       )}
 
@@ -286,80 +259,6 @@ export default function Dashboard({ role }: DashboardProps) {
         </View>
       </View>
     </ScrollView>
-  );
-}
-
-const STATUS_TONES: Record<string, { bg: string; fg: string }> = {
-  Scheduled: { bg: "#dbeafe", fg: "#1d4ed8" },
-  Rescheduled: { bg: "#ede9fe", fg: "#6d28d9" },
-  Arrived: { bg: "#ccfbf1", fg: "#0f766e" },
-  Completed: { bg: "#dcfce7", fg: "#15803d" },
-  Cancelled: { bg: "#f1f5f9", fg: "#475569" },
-  Missed: { bg: "#fee2e2", fg: "#b91c1c" },
-  Pending: { bg: "#fef3c7", fg: "#b45309" },
-  "Awaiting X-Ray": { bg: "#e0f2fe", fg: "#0369a1" },
-  "X-Ray Ready": { bg: "#dbeafe", fg: "#1d4ed8" },
-  Admitted: { bg: "#fce7f3", fg: "#be185d" },
-  Discharged: { bg: "#dcfce7", fg: "#15803d" },
-};
-
-function StatusPill({ status }: { status: string }) {
-  const tone = STATUS_TONES[status] ?? { bg: "#f1f5f9", fg: "#475569" };
-  return (
-    <View style={[styles.pill, { backgroundColor: tone.bg }]}>
-      <Text style={[styles.pillText, { color: tone.fg }]}>{status}</Text>
-    </View>
-  );
-}
-
-function SectionTitle({ title, subtitle, count }: { title: string; subtitle: string; count: number }) {
-  return (
-    <View style={styles.listHeader}>
-      <View style={styles.listHeaderText}>
-        <Text style={styles.sectionTitle}>{title}</Text>
-        <Text style={styles.sectionSubtitleTight}>{subtitle}</Text>
-      </View>
-      <View style={styles.countBadge}>
-        <Text style={styles.countText}>{count}</Text>
-      </View>
-    </View>
-  );
-}
-
-function AppointmentRow({ appointment }: { appointment: TodayAppointment }) {
-  const active = isActiveAppointment(appointment.status);
-  return (
-    <View style={[styles.rowCard, !active && styles.rowCardMuted]}>
-      <View style={styles.timeBox}>
-        <Ionicons name="time-outline" size={15} color="#2563eb" />
-        <Text style={styles.timeText}>{formatTimeOfDay(appointment.time)}</Text>
-      </View>
-      <View style={styles.rowBody}>
-        <Text style={styles.rowTitle} numberOfLines={1}>{appointment.patientName}</Text>
-        <Text style={styles.rowMeta} numberOfLines={1}>
-          {[appointment.patientCode, appointment.code].filter(Boolean).join(" · ") || "Follow-up appointment"}
-        </Text>
-      </View>
-      <StatusPill status={appointment.status} />
-    </View>
-  );
-}
-
-function ExaminationRow({ examination }: { examination: TodayExamination }) {
-  return (
-    <View style={styles.rowCard}>
-      <View style={styles.timeBox}>
-        <Ionicons name="document-text-outline" size={15} color="#2563eb" />
-        <Text style={styles.timeText}>{formatManilaTime(examination.time)}</Text>
-      </View>
-      <View style={styles.rowBody}>
-        <Text style={styles.rowTitle} numberOfLines={1}>{examination.patientName}</Text>
-        <Text style={styles.rowMeta} numberOfLines={1}>
-          {[examination.patientCode, examination.type].filter(Boolean).join(" · ")}
-        </Text>
-      </View>
-      <StatusPill status={examination.status} />
-    </View>
   );
 }
 
