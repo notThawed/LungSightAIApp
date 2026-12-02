@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
   RefreshControl,
@@ -15,7 +15,9 @@ import { supabase } from "../lib/supabase";
 import { getCurrentUserProfile } from "../lib/user";
 import {
   buildIncidenceRows,
+  classificationCaption,
   fetchPopulation,
+  fetchPopulationRelease,
   LEVEL_COLORS,
   markerSize,
   psgcDigits,
@@ -75,13 +77,10 @@ function formatNumber(value: number | null, digits = 2): string {
 
 export default function Geospatial(_props: GeospatialProps) {
   const mapRef = useRef<MapView | null>(null);
-  const now = manilaYearMonth();
-  const monthOptions = useMemo<MonthKey[]>(
-    () => Array.from({ length: 12 }, (_, i) => shiftMonth(now.year, now.month, -i)),
-    [now.year, now.month],
-  );
 
-  const [selectedMonth, setSelectedMonth] = useState<MonthKey>(monthOptions[0]);
+  // Like Streamlit: no month picker; always the current Philippine month.
+  const [period, setPeriod] = useState<MonthKey>(() => manilaYearMonth());
+  const [release, setRelease] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState("");
@@ -117,7 +116,10 @@ export default function Geospatial(_props: GeospatialProps) {
 
       // Six months ending with the selected one: the last two are the
       // current and previous month used for the summary.
-      const months = Array.from({ length: 6 }, (_, i) => shiftMonth(selectedMonth.year, selectedMonth.month, i - 5));
+      const reportMonth = manilaYearMonth();
+      setPeriod(reportMonth);
+      void fetchPopulationRelease().then(setRelease);
+      const months = Array.from({ length: 6 }, (_, i) => shiftMonth(reportMonth.year, reportMonth.month, i - 5));
       const counts = await Promise.all(months.map((m) => loadCounts(m.year, m.month)));
       const current = counts[5];
       const previous = Object.fromEntries(counts[4].map((row) => [row.barangay_key, row.cases]));
@@ -149,7 +151,7 @@ export default function Geospatial(_props: GeospatialProps) {
       setLoading(false);
       setRefreshing(false);
     }
-  }, [selectedMonth]);
+  }, []);
 
   useEffect(() => {
     void load();
@@ -223,20 +225,12 @@ export default function Geospatial(_props: GeospatialProps) {
         </View>
       ) : null}
 
-      <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.monthBar}>
-        {monthOptions.map((m) => {
-          const active = m.year === selectedMonth.year && m.month === selectedMonth.month;
-          return (
-            <TouchableOpacity
-              key={`${m.year}-${m.month}`}
-              style={[styles.monthChip, active && styles.monthChipActive]}
-              onPress={() => { setSelected(null); setSelectedMonth(m); }}
-            >
-              <Text style={[styles.monthText, active && styles.monthTextActive]}>{monthLabel(m.year, m.month, true)}</Text>
-            </TouchableOpacity>
-          );
-        })}
-      </ScrollView>
+      <View style={styles.monthBar}>
+        <View style={[styles.monthChip, styles.monthChipActive]}>
+          <Text style={[styles.monthText, styles.monthTextActive]}>{monthLabel(period.year, period.month)}</Text>
+        </View>
+        <Text style={styles.caption}>Current Philippine reporting month</Text>
+      </View>
 
       {error ? (
         <View style={styles.warning}>
@@ -256,6 +250,8 @@ export default function Geospatial(_props: GeospatialProps) {
             <Kpi label="Month-over-month change" value={change} />
           </View>
 
+          <Text style={styles.caption}>{classificationCaption(rows)}</Text>
+
           <Text style={styles.caption}>
             Study-area reference: {summary?.reference !== null && summary?.reference !== undefined ? formatNumber(summary.reference) : "Unavailable"} first-recorded cases per 100,000
             (population-weighted across {summary?.coveredBarangays ?? 0} mapped patient barangays; PSA-derived 2024 population).
@@ -269,6 +265,12 @@ export default function Geospatial(_props: GeospatialProps) {
               </Text>
             </View>
           ) : null}
+
+          <Text style={styles.caption}>
+            {release
+              ? `Population source: PSA 2024 POPCEN via PSGC API; API dataset ${release}.`
+              : "Population API release information is currently unavailable."}
+          </Text>
 
           <View style={styles.mapCard}>
             <MapView ref={mapRef} style={styles.map} initialRegion={DEFAULT_REGION}>
@@ -384,7 +386,7 @@ export default function Geospatial(_props: GeospatialProps) {
       <View style={styles.note}>
         <Text style={styles.noteText}>
           Interpretation: first hospital-recorded clinician-confirmed cases ÷ 2024 PSA census population × 100,000 for the
-          selected Philippine month. Categories compare each barangay with the population-weighted study-area reference.
+          current Philippine month. Categories compare each barangay with the population-weighted study-area reference.
           Not complete community surveillance, clinical severity, transmission risk, or validated DOH alert levels.
         </Text>
       </View>
@@ -410,7 +412,7 @@ const styles = StyleSheet.create({
   subtitle: { fontSize: 13, lineHeight: 19, color: "#64748b", marginTop: 6 },
   hospitalRow: { flexDirection: "row", alignItems: "center", gap: 6, marginTop: 10 },
   muted: { fontSize: 13, color: "#64748b" },
-  monthBar: { marginTop: 16, marginBottom: 6, flexGrow: 0 },
+  monthBar: { marginTop: 16, marginBottom: 6, flexDirection: "row", alignItems: "center", gap: 10 },
   monthChip: {
     paddingHorizontal: 14, paddingVertical: 8, borderRadius: 999, marginRight: 8,
     backgroundColor: "#ffffff", borderWidth: 1, borderColor: "#e2e8f0",

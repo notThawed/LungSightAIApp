@@ -3,15 +3,20 @@
 // (migration 20261122000000_mobile_hospital_scope). The explicit hospital
 // filters below are an extra guard, not the isolation boundary.
 //
-// Definitions match the Streamlit dashboards:
-//   * Today's examinations: registered today (Asia/Manila), excluding
-//     inpatient ward rounds.
-//   * Today's appointments: follow-ups dated today; "upcoming" counts
-//     Scheduled + Rescheduled, like the Streamlit "Follow-ups today" card.
-//   * Pending / Awaiting X-Ray / X-Ray Ready: current examination status.
+// Stat cards mirror the Streamlit dashboards card for card:
+//   * Staff (pages/staff/dashboard.py): Total Patients, Registered Today,
+//     Pending Examinations, Follow-Ups Today (Scheduled/Rescheduled, today).
+//   * Physician (pages/physician/dashboard.py): Patients to review (unique
+//     patients with an X-Ray Ready examination), Pending examinations,
+//     Pending X-ray requests, Upcoming follow-ups (active, today onward).
+//   * Rad tech (pages/radtech/dashboard.py): Pending X-ray requests,
+//     Awaiting X-ray, X-ray ready, Longest request wait.
+// The lists below the cards: examinations registered today (Asia/Manila,
+// excluding inpatient ward rounds) and follow-ups dated today.
 
 import { supabase } from "./supabase";
 import { manilaDate, manilaDayRange } from "./time";
+import { formatWait, waitingMinutes } from "./flow";
 import {
   isActiveAppointment,
   sortAppointments,
@@ -27,7 +32,7 @@ export type MobileRole = "staff" | "radiologist" | "radiologic_technologist";
 
 export const EXCLUDED_EXAM_TYPE = "Inpatient Round";
 
-export type StatCard = { key: string; label: string; value: number; hint: string; icon: string };
+export type StatCard = { key: string; label: string; value: string; hint: string; icon: string };
 
 export type DashboardData = {
   day: string;
@@ -77,16 +82,58 @@ async function countExaminations(hospitalId: string, status: string): Promise<nu
   return count ?? 0;
 }
 
-async function countPatientsRegisteredToday(hospitalId: string, now: Date): Promise<number> {
-  const { start, end } = manilaDayRange(manilaDate(now));
-  const { count, error } = await supabase
+async function countPatients(hospitalId: string, now?: Date): Promise<number> {
+  let query = supabase
     .from("patients")
     .select("patient_id", { count: "exact", head: true })
-    .eq("hospital_id", hospitalId)
-    .gte("created_at", start)
-    .lt("created_at", end);
+    .eq("hospital_id", hospitalId);
 
-  if (error) fail("registered patients", error);
+  if (now) {
+    const { start, end } = manilaDayRange(manilaDate(now));
+    query = query.gte("created_at", start).lt("created_at", end);
+  }
+
+  const { count, error } = await query;
+  if (error) fail(now ? "registered patients" : "patients", error);
+  return count ?? 0;
+}
+
+/** Unique patients with an X-Ray Ready examination (Streamlit "Patients to review"). */
+async function countPatientsToReview(hospitalId: string): Promise<number> {
+  const { data, error } = await supabase
+    .from("examinations")
+    .select("patient_id, patients!inner(hospital_id)")
+    .eq("patients.hospital_id", hospitalId)
+    .eq("status", "X-Ray Ready")
+    .limit(5000);
+
+  if (error) fail("examinations to review", error);
+  return new Set((data ?? []).map((row: any) => row.patient_id).filter(Boolean)).size;
+}
+
+/** Pending X-ray requests and the oldest request time (Streamlit get_pending_xray_requests). */
+async function pendingXrayRequests(hospitalId: string): Promise<{ count: number; oldest: string | null }> {
+  const { data, count, error } = await supabase
+    .from("xray_requests")
+    .select("requested_at, examinations!inner(examination_id)", { count: "exact" })
+    .eq("hospital_id", hospitalId)
+    .eq("status", "Pending")
+    .order("requested_at", { ascending: true })
+    .limit(1);
+
+  if (error) fail("pending X-ray requests", error);
+  return { count: count ?? 0, oldest: (data?.[0] as any)?.requested_at ?? null };
+}
+
+async function countUpcomingFollowUps(hospitalId: string, now: Date): Promise<number> {
+  const { count, error } = await supabase
+    .from("follow_ups")
+    .select("follow_up_id, patients!inner(hospital_id)", { count: "exact", head: true })
+    .eq("patients.hospital_id", hospitalId)
+    .in("status", ["Scheduled", "Rescheduled"])
+    .gte("follow_up_date", manilaDate(now));
+
+  if (error) fail("upcoming follow-ups", error);
   return count ?? 0;
 }
 
@@ -96,50 +143,45 @@ export async function loadDashboardData(role: MobileRole, hospitalId: string, no
     fetchTodayAppointments(hospitalId, now),
   ]);
 
-  const upcoming = appointments.filter((a) => isActiveAppointment(a.status)).length;
-  const todayExams: StatCard = {
-    key: "today_exams", label: "Today's Examinations", value: examinations.length,
-    hint: "Registered today", icon: "calendar-outline",
-  };
-  const todayAppointments: StatCard = {
-    key: "today_appointments", label: "Today's Appointments", value: upcoming,
-    hint: `${appointments.length} scheduled today`, icon: "people-outline",
-  };
-
   let stats: StatCard[];
 
   if (role === "radiologist") {
-    const [ready, pending] = await Promise.all([
-      countExaminations(hospitalId, "X-Ray Ready"),
+    const [toReview, pending, requests, upcoming] = await Promise.all([
+      countPatientsToReview(hospitalId),
       countExaminations(hospitalId, "Pending"),
+      pendingXrayRequests(hospitalId),
+      countUpcomingFollowUps(hospitalId, now),
     ]);
     stats = [
-      todayExams,
-      todayAppointments,
-      { key: "to_review", label: "X-Ray Ready to Review", value: ready, hint: "Awaiting your review", icon: "checkmark-circle-outline" },
-      { key: "pending", label: "Pending Examinations", value: pending, hint: "Awaiting physician action", icon: "time-outline" },
+      { key: "to_review", label: "Patients to review", value: String(toReview), hint: "With X-ray ready for review", icon: "person-circle-outline" },
+      { key: "pending", label: "Pending examinations", value: String(pending), hint: "Awaiting physician action", icon: "time-outline" },
+      { key: "requests", label: "Pending X-ray requests", value: String(requests.count), hint: "Awaiting imaging", icon: "scan-outline" },
+      { key: "upcoming", label: "Upcoming follow-ups", value: String(upcoming), hint: "Scheduled from today onward", icon: "calendar-outline" },
     ];
   } else if (role === "radiologic_technologist") {
-    const [awaiting, ready] = await Promise.all([
+    const [requests, awaiting, ready] = await Promise.all([
+      pendingXrayRequests(hospitalId),
       countExaminations(hospitalId, "Awaiting X-Ray"),
       countExaminations(hospitalId, "X-Ray Ready"),
     ]);
     stats = [
-      todayExams,
-      todayAppointments,
-      { key: "awaiting", label: "Awaiting X-Ray", value: awaiting, hint: "Examinations awaiting imaging", icon: "scan-outline" },
-      { key: "ready", label: "X-Ray Ready", value: ready, hint: "Sent for physician review", icon: "checkmark-circle-outline" },
+      { key: "requests", label: "Pending X-ray requests", value: String(requests.count), hint: "Requests awaiting action", icon: "clipboard-outline" },
+      { key: "awaiting", label: "Awaiting X-ray", value: String(awaiting), hint: "Examinations awaiting imaging", icon: "scan-outline" },
+      { key: "ready", label: "X-ray ready", value: String(ready), hint: "Ready examinations", icon: "checkmark-circle-outline" },
+      { key: "wait", label: "Longest request wait", value: formatWait(waitingMinutes(requests.oldest, now)), hint: "Oldest pending request", icon: "hourglass-outline" },
     ];
   } else {
-    const [registered, pending] = await Promise.all([
-      countPatientsRegisteredToday(hospitalId, now),
+    const [total, registered, pending] = await Promise.all([
+      countPatients(hospitalId),
+      countPatients(hospitalId, now),
       countExaminations(hospitalId, "Pending"),
     ]);
+    const followUpsToday = appointments.filter((a) => isActiveAppointment(a.status)).length;
     stats = [
-      { key: "registered", label: "Registered Today", value: registered, hint: "New patients today", icon: "person-add-outline" },
-      todayExams,
-      todayAppointments,
-      { key: "pending", label: "Pending Examinations", value: pending, hint: "Awaiting physician action", icon: "time-outline" },
+      { key: "total", label: "Total patients", value: String(total), hint: "Registered at your hospital", icon: "people-outline" },
+      { key: "registered", label: "Registered today", value: String(registered), hint: "New patients today", icon: "person-add-outline" },
+      { key: "pending", label: "Pending examinations", value: String(pending), hint: "Awaiting physician action", icon: "time-outline" },
+      { key: "follow_ups", label: "Follow-ups today", value: String(followUpsToday), hint: "Scheduled for today", icon: "calendar-outline" },
     ];
   }
 
