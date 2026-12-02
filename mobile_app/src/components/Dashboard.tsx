@@ -7,7 +7,6 @@ import {
   ScrollView,
   StyleSheet,
   Text,
-  TouchableOpacity,
   View,
 } from "react-native";
 import { router } from "expo-router";
@@ -24,14 +23,12 @@ interface DashboardProps {
   role?: DashboardRole;
 }
 
-export default function Dashboard({ role }: DashboardProps) {
+export default function Dashboard(_props: DashboardProps) {
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [user, setUser] = useState<UserProfile | null>(null);
   const [data, setData] = useState<DashboardData | null>(null);
   const [dataError, setDataError] = useState("");
-
-  const activeRole = role ?? user?.role;
 
   const loadDashboard = useCallback(async (isRefresh = false) => {
     // Only show the full-screen loader on the initial load.
@@ -95,18 +92,6 @@ export default function Dashboard({ role }: DashboardProps) {
     void loadDashboard(true);
   }, [loadDashboard]);
 
-  const handleNotifications = () => {
-    const current = activeRole ?? "radiologist";
-
-    router.push(
-      current === "radiologist"
-        ? "/physician/notifications"
-        : current === "staff"
-          ? "/staff/notifications"
-          : "/rad_tech/notifications"
-    );
-  };
-
   if (loading || !user) {
     return (
       <View style={styles.center}>
@@ -164,18 +149,6 @@ export default function Dashboard({ role }: DashboardProps) {
           </View>
         </View>
 
-        <TouchableOpacity
-          accessibilityRole="button"
-          accessibilityLabel="Open notifications"
-          style={styles.bellButton}
-          onPress={handleNotifications}
-        >
-          <Ionicons
-            name="notifications-outline"
-            size={23}
-            color="#0f172a"
-          />
-        </TouchableOpacity>
       </View>
 
       <View style={styles.welcomeBlock}>
@@ -344,16 +317,6 @@ const styles = StyleSheet.create({
     fontSize: 12,
     color: "#64748b",
     marginTop: 2,
-  },
-  bellButton: {
-    width: 44,
-    height: 44,
-    borderRadius: 14,
-    backgroundColor: "#ffffff",
-    borderWidth: 1,
-    borderColor: "#e2e8f0",
-    alignItems: "center",
-    justifyContent: "center",
   },
   welcomeBlock: {
     marginTop: 30,

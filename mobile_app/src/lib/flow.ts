@@ -52,7 +52,6 @@ export type FlowArrival = {
 export type LaneView = {
   lane: FlowLane;
   title: string;
-  mine: boolean;
   exams: FlowExam[];
   arrivals: FlowArrival[];
 };
@@ -66,12 +65,6 @@ const STEP_LABELS: Record<StepKey, string> = {
   xray: "X-ray",
   review: "Review",
   outcome: "Outcome",
-};
-
-const VIEWER_LANE: Record<ViewerRole, FlowLane> = {
-  staff: "staff",
-  radiologist: "physician",
-  radiologic_technologist: "rad_tech",
 };
 
 export function laneOf(status: string | null | undefined): FlowLane {
@@ -191,23 +184,20 @@ function byLatestUpdate(a: FlowExam, b: FlowExam): number {
 }
 
 /**
- * Role queues for the Flow board; the viewer's own queue comes first.
- * Finished examinations (Completed / Discharged / Cancelled) are not shown.
+ * Role queues for the Flow board, always in workflow order:
+ * Staff -> Physician -> Rad Tech -> Admitted. Finished examinations
+ * (Completed / Discharged / Cancelled) are not shown.
  */
-export function buildFlowBoard(exams: FlowExam[], arrivals: FlowArrival[], viewer: ViewerRole): LaneView[] {
-  const mine = VIEWER_LANE[viewer];
+export function buildFlowBoard(exams: FlowExam[], arrivals: FlowArrival[]): LaneView[] {
   const inLane = (lane: FlowLane) => exams.filter((e) => laneOf(e.status) === lane);
   const expected = arrivals
     .filter((a) => isActiveAppointment(a.status) && !a.arrived)
     .sort((a, b) => String(a.time ?? "99").localeCompare(String(b.time ?? "99")));
 
-  const lanes: LaneView[] = [
-    { lane: "staff", title: "Expected arrivals", mine: mine === "staff", exams: [], arrivals: expected },
-    { lane: "physician", title: "Physician", mine: mine === "physician", exams: inLane("physician").sort(byWaitingLongest), arrivals: [] },
-    { lane: "rad_tech", title: "X-ray", mine: mine === "rad_tech", exams: inLane("rad_tech").sort(byWaitingLongest), arrivals: [] },
-    { lane: "inpatient", title: "Admitted", mine: false, exams: inLane("inpatient").sort(byLatestUpdate), arrivals: [] },
+  return [
+    { lane: "staff", title: "Staff", exams: [], arrivals: expected },
+    { lane: "physician", title: "Physician", exams: inLane("physician").sort(byWaitingLongest), arrivals: [] },
+    { lane: "rad_tech", title: "Rad Tech", exams: inLane("rad_tech").sort(byWaitingLongest), arrivals: [] },
+    { lane: "inpatient", title: "Admitted", exams: inLane("inpatient").sort(byLatestUpdate), arrivals: [] },
   ];
-
-  const own = lanes.find((l) => l.mine);
-  return own ? [own, ...lanes.filter((l) => !l.mine)] : lanes;
 }

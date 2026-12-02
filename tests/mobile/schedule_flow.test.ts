@@ -114,10 +114,11 @@ test("wait formatting matches Streamlit format_wait", () => {
   assert.equal(formatWait(null), "—");
 });
 
-test("board puts the viewer's queue first, sorts by longest wait, and hides finished patients", () => {
+test("board lists roles in workflow order, sorts by longest wait, and hides finished patients", () => {
   const exams = [
     exam({ id: "late", status: "Pending", timeIn: "2026-12-02T03:00:00Z" }),
     exam({ id: "early", status: "Pending", timeIn: "2026-12-02T01:00:00Z" }),
+    exam({ id: "ready", status: "X-Ray Ready", updatedAt: "2026-12-02T00:30:00Z" }),
     exam({ id: "xr", status: "Awaiting X-Ray", xrayRequestedAt: "2026-12-02T02:00:00Z" }),
     exam({ id: "home", status: "Completed", disposition: "Treated and Sent Home" }),
     exam({ id: "gone", status: "Cancelled" }),
@@ -129,21 +130,14 @@ test("board puts the viewer's queue first, sorts by longest wait, and hides fini
     { id: "A3", patientName: "C", patientCode: null, time: "08:00:00", code: null, status: "Missed", arrived: false },
   ];
 
-  const physician = buildFlowBoard(exams, arrivals, "radiologist");
-  assert.deepEqual(physician.map((l) => l.lane), ["physician", "staff", "rad_tech", "inpatient"]);
-  assert.equal(physician[0].mine, true);
-  assert.deepEqual(physician[0].exams.map((e) => e.id), ["early", "late"]);
-  const shown = physician.flatMap((l) => l.exams.map((e) => e.id));
-  assert.ok(!shown.includes("home") && !shown.includes("gone"));   // finished patients are not on the board
-
-  const radTech = buildFlowBoard(exams, arrivals, "radiologic_technologist");
-  assert.equal(radTech[0].lane, "rad_tech");
-  assert.deepEqual(radTech[0].exams.map((e) => e.id), ["xr"]);
-
-  const staff = buildFlowBoard(exams, arrivals, "staff");
-  assert.equal(staff[0].lane, "staff");
-  assert.deepEqual(staff[0].arrivals.map((a) => a.id), ["A1"]);  // arrived and missed are not "expected"
-  assert.deepEqual(staff.find((l) => l.lane === "inpatient")!.exams.map((e) => e.id), ["adm"]);
+  const board = buildFlowBoard(exams, arrivals);
+  assert.deepEqual(board.map((l) => l.title), ["Staff", "Physician", "Rad Tech", "Admitted"]);
+  assert.deepEqual(board[0].arrivals.map((a) => a.id), ["A1"]);              // arrived and missed are not "expected"
+  assert.deepEqual(board[1].exams.map((e) => e.id), ["ready", "early", "late"]); // longest waiting first
+  assert.deepEqual(board[2].exams.map((e) => e.id), ["xr"]);
+  assert.deepEqual(board[3].exams.map((e) => e.id), ["adm"]);
+  const shown = board.flatMap((l) => l.exams.map((e) => e.id));
+  assert.ok(!shown.includes("home") && !shown.includes("gone"));             // finished patients are not on the board
 });
 
 test("checked-in appointments show as Arrived", () => {

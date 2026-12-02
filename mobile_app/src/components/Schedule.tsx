@@ -1,4 +1,4 @@
-// Schedule tab (read-only): the day's patient flow as role queues, and
+// Schedule tab (read-only): today's patient flow as role queues, and
 // follow-up appointments as a Day / Week / Month calendar. Auto-refreshes
 // every 30 seconds while the screen is focused; pull down to refresh.
 
@@ -88,7 +88,6 @@ export default function Schedule() {
   const [mode, setMode] = useState<CalendarMode>("day");
   const [today, setToday] = useState(() => manilaDate());
   const [anchor, setAnchor] = useState(() => manilaDate());
-  const [flowDay, setFlowDay] = useState(() => manilaDate());
 
   const [appointments, setAppointments] = useState<ScheduleAppointment[]>([]);
   const [flow, setFlow] = useState<{ exams: FlowExam[]; arrivals: FlowArrival[] } | null>(null);
@@ -101,8 +100,6 @@ export default function Schedule() {
   // changing the date during an auto-refresh is never ignored.
   const sequence = useRef(0);
   const profileRef = useRef<UserProfile | null>(null);
-
-  const role = user ? viewerRole(user.role) : null;
 
   const range = useCallback((): { from: string; to: string } => {
     if (mode === "day") return { from: anchor, to: anchor };
@@ -144,7 +141,8 @@ export default function Schedule() {
         if (stale()) return;
         setAppointments(rows);
       } else {
-        const board = await fetchFlow(profile.hospitalId, flowDay, current);
+        // Patient Flow is always today (Philippine time).
+        const board = await fetchFlow(profile.hospitalId, manilaDate(current), current);
         if (stale()) return;
         setFlow(board);
       }
@@ -162,7 +160,7 @@ export default function Schedule() {
         setRefreshing(false);
       }
     }
-  }, [section, range, flowDay]);
+  }, [section, range]);
 
   // Loads on focus and whenever the view/date changes, then auto-refreshes
   // every 30 seconds while this tab is on screen.
@@ -223,14 +221,7 @@ export default function Schedule() {
           onOpenDay={(day) => { setAnchor(day); setMode("day"); }}
         />
       ) : (
-        <FlowView
-          day={flowDay}
-          today={today}
-          role={role}
-          flow={flow}
-          now={now}
-          onDay={(day) => { setFlow(null); setFlowDay(day); }}
-        />
+        <FlowView today={today} flow={flow} now={now} />
       )}
     </ScrollView>
   );
@@ -301,36 +292,22 @@ function Empty({ text }: { text: string }) {
 
 // ------------------------------------------------------------ patient flow
 
-function FlowView({ day, today, role, flow, now, onDay }: {
-  day: string;
+function FlowView({ today, flow, now }: {
   today: string;
-  role: ViewerRole | null;
   flow: { exams: FlowExam[]; arrivals: FlowArrival[] } | null;
   now: Date;
-  onDay: (day: string) => void;
 }) {
-  const nav = (
-    <DateNav
-      label={day === today ? "Today" : formatDayShort(day)}
-      onPrev={() => onDay(addDays(day, -1))}
-      onNext={() => onDay(addDays(day, 1))}
-      onToday={() => onDay(today)}
-      showToday={day !== today}
-    />
-  );
-
-  if (!flow || !role) {
-    return <View>{nav}<ActivityIndicator style={styles.spinner} color="#2563eb" /></View>;
-  }
-
-  // Your own queue always shows; other queues only when they have patients.
-  const lanes = buildFlowBoard(flow.exams, flow.arrivals, role)
-    .filter((lane) => lane.mine || lane.exams.length + lane.arrivals.length > 0);
-
   return (
     <View>
-      {nav}
-      {lanes.map((lane) => <Lane key={lane.lane} lane={lane} now={now} />)}
+      <View style={styles.todayRow}>
+        <Text style={styles.todayLabel}>Today</Text>
+        <Text style={styles.todayDate}>{formatDayLong(today)}</Text>
+      </View>
+      {flow ? (
+        buildFlowBoard(flow.exams, flow.arrivals).map((lane) => <Lane key={lane.lane} lane={lane} now={now} />)
+      ) : (
+        <ActivityIndicator style={styles.spinner} color="#2563eb" />
+      )}
     </View>
   );
 }
@@ -340,19 +317,18 @@ function Lane({ lane, now }: { lane: LaneView; now: Date }) {
   const count = lane.exams.length + lane.arrivals.length;
 
   return (
-    <View style={[styles.lane, lane.mine && { borderColor: tone.fg }]}>
+    <View style={styles.lane}>
       <View style={styles.laneHeader}>
         <View style={[styles.laneIcon, { backgroundColor: tone.bg }]}>
           <Ionicons name={tone.icon} size={16} color={tone.fg} />
         </View>
         <Text style={styles.laneTitle}>{lane.title}</Text>
-        {lane.mine ? <Text style={[styles.mineTag, { color: tone.fg }]}>You</Text> : null}
         <View style={[styles.countBadge, { backgroundColor: tone.bg }]}>
           <Text style={[styles.countText, { color: tone.fg }]}>{count}</Text>
         </View>
       </View>
 
-      {count === 0 ? <Text style={styles.laneEmpty}>Nobody waiting.</Text> : null}
+      {count === 0 ? <Text style={styles.laneEmpty}>No patients.</Text> : null}
       {lane.arrivals.map((a) => <ArrivalRow key={a.id} arrival={a} />)}
       {lane.exams.map((e) => <ExamRow key={e.id} exam={e} now={now} />)}
     </View>
@@ -579,11 +555,14 @@ const styles = StyleSheet.create({
   empty: { fontSize: 13, color: "#94a3b8", textAlign: "center", paddingVertical: 24 },
   card: { backgroundColor: "#ffffff", borderRadius: 16, paddingHorizontal: 14, paddingVertical: 4, marginBottom: 10 },
 
-  lane: { backgroundColor: "#ffffff", borderRadius: 16, borderWidth: 1.5, borderColor: "transparent", paddingHorizontal: 14, paddingVertical: 12, marginBottom: 12 },
+  todayRow: { flexDirection: "row", alignItems: "baseline", gap: 8, marginBottom: 14 },
+  todayLabel: { fontSize: 16, fontWeight: "800", color: "#0f172a" },
+  todayDate: { fontSize: 13, color: "#64748b" },
+
+  lane: { backgroundColor: "#ffffff", borderRadius: 16, paddingHorizontal: 14, paddingVertical: 12, marginBottom: 12 },
   laneHeader: { flexDirection: "row", alignItems: "center", gap: 10 },
   laneIcon: { width: 30, height: 30, borderRadius: 9, alignItems: "center", justifyContent: "center" },
   laneTitle: { flex: 1, fontSize: 15, fontWeight: "800", color: "#0f172a" },
-  mineTag: { fontSize: 11, fontWeight: "800" },
   countBadge: { minWidth: 28, height: 24, borderRadius: 12, paddingHorizontal: 8, alignItems: "center", justifyContent: "center" },
   countText: { fontSize: 12, fontWeight: "800" },
   laneEmpty: { fontSize: 12, color: "#94a3b8", marginTop: 10 },

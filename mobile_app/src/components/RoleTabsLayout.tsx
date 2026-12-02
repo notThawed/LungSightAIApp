@@ -42,13 +42,6 @@ export default function RoleTabsLayout() {
       />
 
       <Tabs.Screen
-        name="notifications"
-        options={{
-          href: null,
-        }}
-      />
-
-      <Tabs.Screen
         name="profile"
         options={{
           title: "Profile",
