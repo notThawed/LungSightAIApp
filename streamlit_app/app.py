@@ -121,60 +121,46 @@ from pages.hospital_administrator import (
 
 
 
+
 # ==================================================
-# INVITE / SET PASSWORD ROUTE
+# INVITATION + RECOVERY TOKEN ROUTING
 # ==================================================
-#
-# Supabase puts the invite token in the URL fragment
-# (#access_token=...).
-#
-# Streamlit cannot directly read URL fragments, so the
-# login flow moves the token into query parameters.
-# ==================================================
+# The existing LungSightAuthRedirect GitHub Pages bridge forwards successful
+# invite/recovery access and refresh tokens into Streamlit query parameters.
+# Strip them from the browser URL as soon as they have been copied to the
+# per-browser Streamlit session state.
+incoming_access = st.query_params.get("access_token")
+incoming_refresh = st.query_params.get("refresh_token")
+incoming_type = (st.query_params.get("type") or "invite").lower()
+incoming_auth_error = st.query_params.get("auth_error")
 
-access_token = st.query_params.get(
-    "access_token"
-)
+if incoming_access or incoming_refresh or incoming_auth_error:
+    # A new link must invalidate the last invitation's state, success screen,
+    # and any previous Supabase recovery client before it is processed.
+    for key in ("invite_access_token", "invite_refresh_token",
+                "invite_session_ready", "ls_recovery_auth_client",
+                "password_set_success", "ls_new_password", "ls_confirm_password",
+                "ls_link_error"):
+        st.session_state.pop(key, None)
 
-refresh_token = st.query_params.get(
-    "refresh_token"
-)
+    if (incoming_access and incoming_refresh
+            and incoming_type in ("invite", "recovery")
+            and not incoming_auth_error):
+        st.session_state["invite_access_token"] = incoming_access
+        st.session_state["invite_refresh_token"] = incoming_refresh
+        st.session_state["invite_type"] = incoming_type
+    else:
+        # Do not show raw Supabase error_description in the browser.
+        st.session_state["ls_link_error"] = True
+        st.session_state["invite_type"] = "recovery"
 
-invite_type = st.query_params.get(
-    "type"
-)
+    st.query_params.clear()
 
-if access_token and refresh_token:
-
-    st.session_state["invite_access_token"] = (
-        access_token
-    )
-
-    st.session_state["invite_refresh_token"] = (
-        refresh_token
-    )
-
-    st.session_state["invite_type"] = (
-        invite_type
-    )
-
-
-if (
-    st.session_state.get(
-        "invite_access_token"
-    )
-    and
-    st.session_state.get(
-        "invite_refresh_token"
-    )
-):
-
+if (st.session_state.get("invite_access_token")
+        and st.session_state.get("invite_refresh_token")) or st.session_state.get("ls_link_error"):
     from screens.set_password import show as show_set_password
-
     show_set_password()
-
     st.stop()
-
 
 # ==================================================
 # SUBSCRIPTION CONTEXT
@@ -182,35 +168,26 @@ if (
 
 def get_cached_subscription_context(user):
     """
-    Return the subscription context for the current user.
+    Fetch the current subscription context on every
+    Streamlit script rerun.
 
-    The context is cached in session state and refreshed
-    when the hospital_id changes.
+    Avoid stale subscription states when a hospital
+    expires, renews, or becomes inactive.
     """
 
     if not user:
+        st.session_state.pop("subscription_context", None)
         return None
 
     hospital_id = user.get("hospital_id")
 
     if not hospital_id:
+        st.session_state.pop("subscription_context", None)
         return None
 
-    cached = st.session_state.get(
-        "subscription_context"
-    )
+    context = get_subscription_context(hospital_id)
 
-    if (
-        cached
-        and cached.get("hospital_id") == hospital_id
-    ):
-        return cached
-
-    context = get_subscription_context(
-        hospital_id
-    )
-
-    st.session_state.subscription_context = context
+    st.session_state["subscription_context"] = context
 
     return context
 
@@ -487,10 +464,10 @@ if subscription_context:
     # EXPIRED / NO SUBSCRIPTION
     # --------------------------------------------------
 
-    if sub_state in (
-        "expired",
-        "none",
-        "cancelled",
+    if sub_state not in (
+        "active",
+        "grace",
+        "setup_pending",
     ):
 
         from pages.hospital_administrator import (
@@ -585,6 +562,19 @@ if subscription_context:
 # ==================================================
 # ROLE-BASED DASHBOARD
 # ==================================================
+
+# Phase 2B: block clinical roles until hospital setup is complete.
+# Hospital Admin retains access to the existing setup wizard.
+if (
+    subscription_context
+    and subscription_context.get("state") == "setup_pending"
+    and role != "Hospital Admin"
+):
+    st.warning(
+        "Your hospital setup is not yet complete. "
+        "Please contact your Hospital Administrator."
+    )
+    st.stop()
 
 if role == "Radiologist":
 

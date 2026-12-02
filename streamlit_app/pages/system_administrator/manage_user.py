@@ -1,3 +1,4 @@
+# LUNGSIGHT_PSGC_NO_MANUAL_GEO_V2
 from datetime import date, datetime
 
 import streamlit as st
@@ -36,6 +37,7 @@ from streamlit_app.components.ui import (
     pill,
 )
 
+from backend.geospatial_backend.psgc_locations import choose_psgc_location, user_location_payload
 from shared.assets import load_css
 
 from backend.backend_utils.subscription_usage import (
@@ -350,7 +352,7 @@ def render_user_form(user=None):
     errors = st.container()
 
     # ---- Form structure ----
-    with st.form(f"user_form_{form_prefix}", clear_on_submit=False):
+    with st.container():  # PSGC cascading address selectors need reruns
 
         st.markdown(
             f"<div class='sa-form-section-title'>"
@@ -372,7 +374,9 @@ def render_user_form(user=None):
                 type="password",
                 placeholder="Leave blank to keep the current password",
                 key=f"{form_prefix}password",
+                help="Strong password: at least 12 characters, uppercase/lowercase, number, symbol, and no spaces. Prefer sending an account recovery email instead.",
             )
+            st.caption("Password changes require 12+ characters, upper/lowercase letters, a number, and a symbol. For self-service, use Account Access Recovery.")
 
         st.markdown(
             f"<div class='sa-form-section-title' style='margin-top:1.25rem;'>"
@@ -433,18 +437,23 @@ def render_user_form(user=None):
             errors.error("Invalid date selected.")
             birthdate = None
 
-        contact_col, addr_col = st.columns([1, 1.5])
-        contact_number = contact_col.text_input(
+        contact_number = st.text_input(
             "Contact number",
             value=user.get("user_contact_number") or "",
             placeholder="+63 912 345 6789",
             key=f"{form_prefix}contact",
         )
-        address = addr_col.text_input(
-            "Address",
-            value=user.get("user_address") or "",
-            placeholder="City / Province",
-            key=f"{form_prefix}address",
+        st.markdown("**Residential Address (PSGC)**")
+        selected_user_location = choose_psgc_location(
+            f"{form_prefix}user_geo_", existing=user
+        )
+        address = (
+            selected_user_location["address"] if selected_user_location
+            else (user.get("user_address") or "")
+        )
+        user_address_fields = (
+            user_location_payload(selected_user_location)
+            if selected_user_location else None
         )
 
         st.markdown(
@@ -473,8 +482,8 @@ def render_user_form(user=None):
 
         st.write("")
         cancel_col, save_col = st.columns(2)
-        cancel = cancel_col.form_submit_button("Cancel", width="stretch")
-        submitted = save_col.form_submit_button(
+        cancel = cancel_col.button("Cancel", width="stretch")
+        submitted = save_col.button(
             "Save changes" if is_edit else "Create user", type="primary", width="stretch"
         )
 
@@ -486,6 +495,12 @@ def render_user_form(user=None):
 
     # ---- Validation ----
     if birthdate is None:
+        return
+
+    if selected_user_location is None and (
+        not is_edit or st.session_state.get(f"{form_prefix}user_geo_region")
+    ):
+        errors.error("Choose the complete Region, Province, City, and Barangay.")
         return
 
     if not is_edit and not email.strip():
@@ -529,6 +544,7 @@ def render_user_form(user=None):
                 sex=sex,
                 contact_number=contact_number.strip(),
                 address=address.strip(),
+                address_fields=user_address_fields,
                 hospital_id=hospital_id,
             )
         done_message, fail_message = "User updated successfully.", "Failed to update user."
@@ -556,6 +572,7 @@ def render_user_form(user=None):
                 sex=sex,
                 contact_number=contact_number.strip(),
                 address=address.strip(),
+                address_fields=user_address_fields,
                 hospital_id=hospital_id,
             )
         done_message, fail_message = "User registered successfully.", "Failed to create user."
@@ -686,6 +703,46 @@ def show_view_user(user_id):
                 f"</div>",
                 unsafe_allow_html=True,
             )
+
+
+        # Resend setup/recovery email for an existing Supabase Auth user.
+        # Only offer the action on active accounts; backend re-checks rights.
+        actor, is_hospital_admin, actor_hospital_id, _ = get_current_user_info()
+        actor_role = (actor.get("role") or "").strip().lower()
+        allowed = (
+            bool(st.session_state.get("logged_in"))
+            and actor_role in ("superadmin", "hospital admin")
+            and bool(user.get("is_active"))
+            and str(actor.get("user_id")) != str(user_id)
+            and (
+                actor_role == "superadmin"
+                or (
+                    actor_hospital_id is not None
+                    and str(actor_hospital_id) == str(user.get("hospital_id"))
+                    and role_name_of(user).strip().lower() != "superadmin"
+                )
+            )
+        )
+        if allowed:
+            st.markdown('<div class="ls-admin-recovery-heading"><span class="material-symbols-rounded">mail</span>Account Access Recovery</div>', unsafe_allow_html=True)
+            st.caption("If the original invitation expired, send a fresh account access link. This does not create a duplicate user.")
+            if st.button(
+                "Resend Setup / Recovery Email",
+                key=f"resend_access_{user_id}",
+                icon=":material/forward_to_inbox:",
+                use_container_width=True,
+                help="Send to the staff member's existing registered authentication email.",
+            ):
+                from backend.backend_utils.account_recovery import send_staff_access_email
+                try:
+                    send_staff_access_email(str(actor.get("user_id")), str(user_id))
+                    st.success("Account access email requested. Ask the user to check their inbox and spam folder.")
+                except PermissionError:
+                    st.error("You do not have permission to send this email.")
+                except ValueError as exc:
+                    st.error(str(exc))
+                except Exception:
+                    st.error("The email request could not be completed. Check Supabase email settings or retry later.")
 
         close_button(f"close_user_{user_id}")
 

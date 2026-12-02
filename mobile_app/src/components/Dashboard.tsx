@@ -7,7 +7,6 @@ import {
   ScrollView,
   StyleSheet,
   Text,
-  TouchableOpacity,
   View,
 } from "react-native";
 import { router } from "expo-router";
@@ -15,6 +14,8 @@ import Ionicons from "@expo/vector-icons/Ionicons";
 
 import { supabase } from "../lib/supabase";
 import { getCurrentUserProfile, UserProfile } from "../lib/user";
+import { loadDashboardData } from "../lib/dashboard";
+import type { DashboardData } from "../lib/dashboard";
 
 type DashboardRole = "staff" | "radiologist" | "radiologic_technologist";
 
@@ -22,12 +23,12 @@ interface DashboardProps {
   role?: DashboardRole;
 }
 
-export default function Dashboard({ role }: DashboardProps) {
+export default function Dashboard(_props: DashboardProps) {
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [user, setUser] = useState<UserProfile | null>(null);
-
-  const activeRole = role ?? user?.role;
+  const [data, setData] = useState<DashboardData | null>(null);
+  const [dataError, setDataError] = useState("");
 
   const loadDashboard = useCallback(async (isRefresh = false) => {
     // Only show the full-screen loader on the initial load.
@@ -40,10 +41,11 @@ export default function Dashboard({ role }: DashboardProps) {
     try {
       const profile = await getCurrentUserProfile();
 
-      // Preserve the mobile role restriction.
+      // Mobile is for clinical staff roles only.
       if (
         profile.role !== "radiologist" &&
-        profile.role !== "radiologic_technologist"
+        profile.role !== "radiologic_technologist" &&
+        profile.role !== "staff"
       ) {
         await supabase.auth.signOut();
         router.replace("/login");
@@ -51,6 +53,19 @@ export default function Dashboard({ role }: DashboardProps) {
       }
 
       setUser(profile);
+
+      if (profile.hospitalId) {
+        try {
+          setData(await loadDashboardData(profile.role, profile.hospitalId));
+          setDataError("");
+        } catch (error) {
+          console.error("Dashboard data error:", error);
+          setDataError("Some dashboard information could not be loaded. Pull down to try again.");
+        }
+      } else {
+        setData(null);
+        setDataError("");
+      }
     } catch (error) {
       console.error("Dashboard error:", error);
 
@@ -77,16 +92,6 @@ export default function Dashboard({ role }: DashboardProps) {
     void loadDashboard(true);
   }, [loadDashboard]);
 
-  const handleNotifications = () => {
-    const isPhysician = (activeRole ?? "radiologist") === "radiologist";
-
-    router.push(
-      isPhysician
-        ? "/physician/notifications"
-        : "/rad_tech/notifications"
-    );
-  };
-
   if (loading || !user) {
     return (
       <View style={styles.center}>
@@ -100,6 +105,14 @@ export default function Dashboard({ role }: DashboardProps) {
   const displayName = isPhysician
     ? `Dr. ${user.fullName}`
     : user.fullName;
+  const roleLabel = isPhysician
+    ? "Radiologist / Physician"
+    : user.role === "staff"
+      ? "Staff"
+      : "Radiologic Technologist";
+  const hospitalLabel =
+    user.hospitalName ||
+    (user.hospitalId ? "Hospital name unavailable" : "Hospital not assigned");
 
   return (
     <ScrollView
@@ -136,18 +149,6 @@ export default function Dashboard({ role }: DashboardProps) {
           </View>
         </View>
 
-        <TouchableOpacity
-          accessibilityRole="button"
-          accessibilityLabel="Open notifications"
-          style={styles.bellButton}
-          onPress={handleNotifications}
-        >
-          <Ionicons
-            name="notifications-outline"
-            size={23}
-            color="#0f172a"
-          />
-        </TouchableOpacity>
       </View>
 
       <View style={styles.welcomeBlock}>
@@ -161,63 +162,55 @@ export default function Dashboard({ role }: DashboardProps) {
             color="#64748b"
           />
           <Text style={styles.hospital}>
-            {user.hospitalName || "Hospital not assigned"}
+            {hospitalLabel}
           </Text>
         </View>
       </View>
 
       <View style={styles.roleBadge}>
         <Ionicons
-          name={isPhysician ? "medkit-outline" : "scan-outline"}
+          name={isPhysician ? "medkit-outline" : user.role === "staff" ? "people-outline" : "scan-outline"}
           size={15}
           color="#1d4ed8"
         />
         <Text style={styles.roleText}>
-          {isPhysician
-            ? "Radiologist / Physician"
-            : "Radiologic Technologist"}
+          {roleLabel}
         </Text>
       </View>
 
       <View style={styles.sectionHeader}>
-        <Text style={styles.sectionTitle}>Overview</Text>
-        <Text style={styles.demoLabel}>PLACEHOLDER</Text>
+        <Text style={styles.sectionTitle}>Today</Text>
+        {data ? <Text style={styles.demoLabel}>{data.day}</Text> : null}
       </View>
 
       <Text style={styles.sectionSubtitle}>
-        Your clinical activity at a glance.
+        Live figures for your hospital (Philippine time). See Schedule for patients and appointments.
       </Text>
 
-      <View style={styles.statsGrid}>
-        <StatCard
-          icon="calendar-outline"
-          label={
-            isPhysician ? "Today's Cases" : "Today's Examinations"
-          }
-          value="—"
-          hint="Not connected yet"
-        />
-        <StatCard
-          icon="time-outline"
-          label={
-            isPhysician ? "Pending Results" : "Pending Uploads"
-          }
-          value="—"
-          hint="Not connected yet"
-        />
-        <StatCard
-          icon="checkmark-circle-outline"
-          label={isPhysician ? "Reviewed" : "Processing"}
-          value="—"
-          hint="Not connected yet"
-        />
-        <StatCard
-          icon="alert-circle-outline"
-          label={isPhysician ? "High Risk" : "Completed"}
-          value="—"
-          hint="Not connected yet"
-        />
-      </View>
+      {dataError ? (
+        <View style={styles.errorBanner}>
+          <Ionicons name="warning-outline" size={18} color="#b45309" />
+          <Text style={styles.errorBannerText}>{dataError}</Text>
+        </View>
+      ) : null}
+
+      {!user.hospitalId ? (
+        <EmptyState text="Your account is not assigned to a hospital. Contact your administrator." />
+      ) : (
+        <>
+          <View style={styles.statsGrid}>
+            {(data?.stats ?? []).map((stat) => (
+              <StatCard
+                key={stat.key}
+                icon={stat.icon as React.ComponentProps<typeof Ionicons>["name"]}
+                label={stat.label}
+                value={String(stat.value)}
+                hint={stat.hint}
+              />
+            ))}
+          </View>
+        </>
+      )}
 
       <View style={styles.infoCard}>
         <View style={styles.infoIcon}>
@@ -239,6 +232,14 @@ export default function Dashboard({ role }: DashboardProps) {
         </View>
       </View>
     </ScrollView>
+  );
+}
+
+function EmptyState({ text }: { text: string }) {
+  return (
+    <View style={styles.emptyCard}>
+      <Text style={styles.emptyText}>{text}</Text>
+    </View>
   );
 }
 
@@ -316,16 +317,6 @@ const styles = StyleSheet.create({
     fontSize: 12,
     color: "#64748b",
     marginTop: 2,
-  },
-  bellButton: {
-    width: 44,
-    height: 44,
-    borderRadius: 14,
-    backgroundColor: "#ffffff",
-    borderWidth: 1,
-    borderColor: "#e2e8f0",
-    alignItems: "center",
-    justifyContent: "center",
   },
   welcomeBlock: {
     marginTop: 30,
@@ -438,6 +429,116 @@ const styles = StyleSheet.create({
     color: "#94a3b8",
     marginTop: 3,
   },
+  errorBanner: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    backgroundColor: "#fffbeb",
+    borderColor: "#fde68a",
+    borderWidth: 1,
+    borderRadius: 12,
+    padding: 12,
+    marginBottom: 12,
+  },
+  errorBannerText: {
+    flex: 1,
+    fontSize: 12,
+    color: "#92400e",
+  },
+  listHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    marginTop: 22,
+    marginBottom: 10,
+  },
+  listHeaderText: {
+    flex: 1,
+  },
+  sectionSubtitleTight: {
+    fontSize: 12,
+    color: "#64748b",
+    marginTop: 3,
+  },
+  countBadge: {
+    minWidth: 30,
+    height: 30,
+    borderRadius: 15,
+    paddingHorizontal: 8,
+    backgroundColor: "#dbeafe",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  countText: {
+    fontSize: 13,
+    fontWeight: "800",
+    color: "#1d4ed8",
+  },
+  rowCard: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 12,
+    backgroundColor: "#ffffff",
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: "#edf2f7",
+    padding: 12,
+    marginBottom: 8,
+  },
+  rowCardMuted: {
+    opacity: 0.6,
+  },
+  timeBox: {
+    width: 78,
+    alignItems: "center",
+    gap: 3,
+    paddingVertical: 6,
+    borderRadius: 10,
+    backgroundColor: "#eff6ff",
+  },
+  timeText: {
+    fontSize: 11,
+    fontWeight: "700",
+    color: "#1e3a8a",
+    textAlign: "center",
+  },
+  rowBody: {
+    flex: 1,
+    minWidth: 0,
+  },
+  rowTitle: {
+    fontSize: 14,
+    fontWeight: "700",
+    color: "#0f172a",
+  },
+  rowMeta: {
+    fontSize: 12,
+    color: "#64748b",
+    marginTop: 2,
+  },
+  pill: {
+    borderRadius: 999,
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+  },
+  pillText: {
+    fontSize: 10,
+    fontWeight: "800",
+  },
+  emptyCard: {
+    backgroundColor: "#ffffff",
+    borderRadius: 14,
+    borderWidth: 1,
+    borderStyle: "dashed",
+    borderColor: "#cbd5e1",
+    padding: 16,
+    marginBottom: 8,
+  },
+  emptyText: {
+    fontSize: 13,
+    color: "#64748b",
+    textAlign: "center",
+  },
   infoCard: {
     flexDirection: "row",
     alignItems: "flex-start",
@@ -445,7 +546,7 @@ const styles = StyleSheet.create({
     backgroundColor: "#eff6ff",
     borderRadius: 16,
     padding: 16,
-    marginTop: 9,
+    marginTop: 22,
   },
   infoIcon: {
     width: 38,

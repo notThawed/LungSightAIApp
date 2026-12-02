@@ -1,596 +1,279 @@
-import { useEffect, useRef, useState } from "react";
+// Geospatial tab: the current Philippine month's map only (like Streamlit,
+// no month picker). Counts come from public.hospital_barangay_cases; the
+// incidence colours use the same rules as Streamlit (lib/incidence.ts).
+
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
+  RefreshControl,
   ScrollView,
   StyleSheet,
   Text,
   View,
-  Pressable,
 } from "react-native";
 import MapView, { Callout, Marker } from "react-native-maps";
+import Ionicons from "@expo/vector-icons/Ionicons";
 
 import { supabase } from "../lib/supabase";
+import { getCurrentUserProfile } from "../lib/user";
+import {
+  buildIncidenceRows,
+  fetchPopulation,
+  LEVEL_COLORS,
+  markerSize,
+  psgcDigits,
+} from "../lib/incidence";
+import type { BarangayCount, IncidenceSummary, Population } from "../lib/incidence";
+import { manilaYearMonth, monthLabel } from "../lib/time";
 
-type Hospital = {
-  hospital_id: string;
-  hospital_name: string;
-  address: string;
-  latitude: number | null;
-  longitude: number | null;
-};
+type GeospatialProps = { role?: string };
+
+type Hospital = { name: string; latitude: number | null; longitude: number | null };
+
+type MonthKey = { year: number; month: number };
 
 const DEFAULT_REGION = {
   latitude: 10.3157,
   longitude: 123.8854,
-  latitudeDelta: 0.5,
-  longitudeDelta: 0.5,
+  latitudeDelta: 0.3,
+  longitudeDelta: 0.3,
 };
 
-export default function Geospatial() {
+const LEGEND: { label: string; color: string }[] = [
+  { label: "Low", color: LEVEL_COLORS.Low },
+  { label: "Moderate", color: LEVEL_COLORS.Moderate },
+  { label: "High", color: LEVEL_COLORS.High },
+  { label: "No cases", color: LEVEL_COLORS["No cases"] },
+  { label: "No population data", color: LEVEL_COLORS.Unavailable },
+];
+
+async function loadCounts(year: number, month: number): Promise<BarangayCount[]> {
+  const { data, error } = await supabase.rpc("hospital_barangay_cases", { p_year: year, p_month: month });
+  if (error) throw new Error(error.message);
+  return ((data ?? []) as any[]).map((row) => ({
+    barangay_key: String(row.barangay_key),
+    province: row.province ?? "",
+    city: row.city ?? "",
+    barangay: row.barangay ?? "",
+    latitude: row.latitude === null || row.latitude === undefined ? null : Number(row.latitude),
+    longitude: row.longitude === null || row.longitude === undefined ? null : Number(row.longitude),
+    cases: Number(row.cases) || 0,
+  }));
+}
+
+function hasCoordinates(row: { latitude: number | null; longitude: number | null }): boolean {
+  return (
+    row.latitude !== null && row.longitude !== null &&
+    Number.isFinite(row.latitude) && Number.isFinite(row.longitude) &&
+    Math.abs(row.latitude) <= 90 && Math.abs(row.longitude) <= 180
+  );
+}
+
+function formatNumber(value: number | null, digits = 2): string {
+  if (value === null) return "Unavailable";
+  return value.toLocaleString(undefined, { maximumFractionDigits: digits });
+}
+
+export default function Geospatial(_props: GeospatialProps) {
   const mapRef = useRef<MapView | null>(null);
-
-  const [hospitals, setHospitals] = useState<Hospital[]>([]);
+  const [period, setPeriod] = useState<MonthKey>(() => manilaYearMonth());
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState("");
-  const [selectedHospital, setSelectedHospital] =
-    useState<Hospital | null>(null);
+  const [hospital, setHospital] = useState<Hospital | null>(null);
+  const [summary, setSummary] = useState<IncidenceSummary | null>(null);
+  const [catalogSize, setCatalogSize] = useState(0);
 
-  useEffect(() => {
-    let mounted = true;
+  const load = useCallback(async (isRefresh = false) => {
+    if (isRefresh) setRefreshing(true);
+    else setLoading(true);
+    setError("");
 
-    async function loadHospitals() {
-      try {
-        const { data, error: queryError } = await supabase
-          .from("hospitals")
-          .select(
-            "hospital_id, hospital_name, address, latitude, longitude"
-          )
-          .eq("is_active", true)
-          .order("hospital_name", { ascending: true });
-
-        if (queryError) {
-          throw new Error(queryError.message);
-        }
-
-        if (!mounted) return;
-
-        const results = (data ?? []) as Hospital[];
-        setHospitals(results);
-
-        const mapped = results.filter(
-          (hospital) =>
-            hospital.latitude !== null &&
-            hospital.longitude !== null &&
-            Number.isFinite(Number(hospital.latitude)) &&
-            Number.isFinite(Number(hospital.longitude)) &&
-            Math.abs(Number(hospital.latitude)) <= 90 &&
-            Math.abs(Number(hospital.longitude)) <= 180
-        );
-
-        if (mapped.length > 0) {
-          const coordinates = mapped.map((hospital) => ({
-            latitude: Number(hospital.latitude),
-            longitude: Number(hospital.longitude),
-          }));
-
-          if (coordinates.length === 1) {
-            mapRef.current?.animateToRegion(
-              {
-                ...coordinates[0],
-                latitudeDelta: 0.08,
-                longitudeDelta: 0.08,
-              },
-              500
-            );
-          } else {
-            mapRef.current?.fitToCoordinates(coordinates, {
-              edgePadding: {
-                top: 60,
-                right: 60,
-                bottom: 60,
-                left: 60,
-              },
-              animated: true,
-            });
-          }
-        }
-      } catch (err) {
-        console.error("Geospatial loading error:", err);
-
-        if (mounted) {
-          setError(
-            err instanceof Error
-              ? err.message
-              : "Unable to load hospital locations."
-          );
-        }
-      } finally {
-        if (mounted) {
-          setLoading(false);
-        }
+    try {
+      const profile = await getCurrentUserProfile();
+      if (!profile.hospitalId) {
+        throw new Error("Your account is not assigned to a hospital.");
       }
+
+      const { data: hospitalRow } = await supabase
+        .from("hospitals")
+        .select("hospital_name, latitude, longitude")
+        .eq("hospital_id", profile.hospitalId)
+        .maybeSingle();
+
+      setHospital({
+        name: hospitalRow?.hospital_name ?? profile.hospitalName ?? "Your hospital",
+        latitude: hospitalRow?.latitude === null || hospitalRow?.latitude === undefined ? null : Number(hospitalRow.latitude),
+        longitude: hospitalRow?.longitude === null || hospitalRow?.longitude === undefined ? null : Number(hospitalRow.longitude),
+      });
+
+      const reportMonth = manilaYearMonth();
+      setPeriod(reportMonth);
+      const current = await loadCounts(reportMonth.year, reportMonth.month);
+
+      const codes = current.map((row) => row.barangay_key).filter((key) => psgcDigits(key));
+      const results = await Promise.allSettled(codes.map((code) => fetchPopulation(code)));
+      const populations: Record<string, Population | null> = {};
+      results.forEach((result, index) => {
+        populations[codes[index]] = result.status === "fulfilled" ? result.value : null;
+      });
+
+      setCatalogSize(current.length);
+      setSummary(buildIncidenceRows(current, {}, populations));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Unable to load geospatial data.");
+      setSummary(null);
+    } finally {
+      setLoading(false);
+      setRefreshing(false);
     }
-
-    loadHospitals();
-
-    return () => {
-      mounted = false;
-    };
   }, []);
 
-  const mappedHospitals = hospitals.filter(
-    (hospital) =>
-      hospital.latitude !== null &&
-      hospital.longitude !== null &&
-      Number.isFinite(Number(hospital.latitude)) &&
-      Number.isFinite(Number(hospital.longitude)) &&
-      Math.abs(Number(hospital.latitude)) <= 90 &&
-      Math.abs(Number(hospital.longitude)) <= 180
-  );
+  useEffect(() => {
+    void load();
+  }, [load]);
 
-  const unmappedHospitals = hospitals.filter(
-    (hospital) => !mappedHospitals.includes(hospital)
-  );
+  const rows = summary?.rows ?? [];
+  const mapped = rows.filter(hasCoordinates);
+  const maxIncidence = Math.max(0, ...rows.map((r) => r.incidence ?? 0));
+
+  useEffect(() => {
+    const points = mapped.map((r) => ({ latitude: r.latitude as number, longitude: r.longitude as number }));
+    if (hospital && hasCoordinates(hospital)) {
+      points.push({ latitude: hospital.latitude as number, longitude: hospital.longitude as number });
+    }
+    if (points.length > 0 && mapRef.current) {
+      setTimeout(() => {
+        mapRef.current?.fitToCoordinates(points, {
+          edgePadding: { top: 60, right: 60, bottom: 60, left: 60 },
+          animated: true,
+        });
+      }, 300);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [summary, hospital]);
 
   if (loading) {
     return (
       <View style={styles.center}>
         <ActivityIndicator size="large" color="#2563eb" />
-        <Text style={styles.loadingText}>
-          Loading hospital locations...
-        </Text>
-      </View>
-    );
-  }
-
-  if (error) {
-    return (
-      <View style={styles.center}>
-        <Text style={styles.errorTitle}>
-          Unable to Load Map
-        </Text>
-        <Text style={styles.errorText}>{error}</Text>
+        <Text style={styles.muted}>Loading map...</Text>
       </View>
     );
   }
 
   return (
     <ScrollView
-      style={styles.screen}
+      style={styles.container}
       contentContainerStyle={styles.content}
+      refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => void load(true)} colors={["#2563eb"]} />}
     >
-      <Text style={styles.title}>Geospatial Mapping</Text>
-
-      <Text style={styles.subtitle}>
-        Explore registered LungSight hospital locations.
-      </Text>
-
-      <View style={styles.statsRow}>
-        <View style={styles.statCard}>
-          <Text style={styles.statNumber}>
-            {hospitals.length}
-          </Text>
-          <Text style={styles.statLabel}>
-            Active Hospitals
-          </Text>
+      <Text style={styles.eyebrow}>GEOSPATIAL</Text>
+      <Text style={styles.title}>Pneumonia Case Map</Text>
+      <View style={styles.metaRow}>
+        <View style={styles.monthChip}>
+          <Ionicons name="calendar-outline" size={13} color="#ffffff" />
+          <Text style={styles.monthText}>{monthLabel(period.year, period.month)}</Text>
         </View>
-
-        <View style={styles.statCard}>
-          <Text style={styles.statNumber}>
-            {mappedHospitals.length}
-          </Text>
-          <Text style={styles.statLabel}>
-            Mapped Locations
-          </Text>
-        </View>
+        {hospital ? <Text style={styles.muted} numberOfLines={1}>{hospital.name}</Text> : null}
       </View>
 
-      <View style={styles.mapCard}>
-        <MapView
-          ref={mapRef}
-          style={styles.map}
-          initialRegion={DEFAULT_REGION}
-          onMapReady={() => {
-            if (mappedHospitals.length > 1) {
-              mapRef.current?.fitToCoordinates(
-                mappedHospitals.map((hospital) => ({
-                  latitude: Number(hospital.latitude),
-                  longitude: Number(hospital.longitude),
-                })),
-                {
-                  edgePadding: {
-                    top: 60,
-                    right: 60,
-                    bottom: 60,
-                    left: 60,
-                  },
-                  animated: false,
-                }
-              );
-            }
-          }}
-        >
-          {mappedHospitals.map((hospital) => (
-            <Marker
-              key={hospital.hospital_id}
-              coordinate={{
-                latitude: Number(hospital.latitude),
-                longitude: Number(hospital.longitude),
-              }}
-              pinColor="#2563eb"
-              onPress={() => setSelectedHospital(hospital)}
-            >
-              <Callout
-                onPress={() => setSelectedHospital(hospital)}
-              >
-                <View style={styles.callout}>
-                  <Text style={styles.calloutTitle}>
-                    {hospital.hospital_name}
-                  </Text>
-                  <Text style={styles.calloutAddress}>
-                    {hospital.address}
-                  </Text>
-                  <Text style={styles.calloutHint}>
-                    Tap to view details
-                  </Text>
-                </View>
-              </Callout>
-            </Marker>
-          ))}
-        </MapView>
-      </View>
-
-      {selectedHospital && (
-        <View style={styles.selectedCard}>
-          <Text style={styles.sectionTitle}>
-            Selected Hospital
-          </Text>
-
-          <Text style={styles.hospitalName}>
-            {selectedHospital.hospital_name}
-          </Text>
-
-          <Text style={styles.address}>
-            {selectedHospital.address}
-          </Text>
-
-          <Text style={styles.coordinates}>
-            Latitude: {selectedHospital.latitude}
-          </Text>
-
-          <Text style={styles.coordinates}>
-            Longitude: {selectedHospital.longitude}
-          </Text>
-
-          <Pressable
-            style={styles.clearButton}
-            onPress={() => setSelectedHospital(null)}
-          >
-            <Text style={styles.clearButtonText}>
-              Clear Selection
-            </Text>
-          </Pressable>
+      {error ? (
+        <View style={styles.warning}>
+          <Ionicons name="warning-outline" size={18} color="#b45309" />
+          <Text style={styles.warningText}>{error}</Text>
         </View>
-      )}
-
-      <View style={styles.listSection}>
-        <Text style={styles.sectionTitle}>
-          Hospital Locations
-        </Text>
-
-        {mappedHospitals.length === 0 ? (
-          <View style={styles.emptyCard}>
-            <Text style={styles.emptyTitle}>
-              No mapped hospitals yet
-            </Text>
-            <Text style={styles.emptyText}>
-              Active hospitals need valid latitude and
-              longitude values in Supabase to appear
-              on the map.
-            </Text>
-          </View>
-        ) : (
-          mappedHospitals.map((hospital) => (
-            <Pressable
-              key={hospital.hospital_id}
-              style={styles.hospitalCard}
-              onPress={() => {
-                setSelectedHospital(hospital);
-
-                mapRef.current?.animateToRegion(
-                  {
-                    latitude: Number(hospital.latitude),
-                    longitude: Number(hospital.longitude),
-                    latitudeDelta: 0.04,
-                    longitudeDelta: 0.04,
-                  },
-                  500
+      ) : catalogSize === 0 ? (
+        <View style={styles.emptyCard}>
+          <Text style={styles.muted}>No patient records with barangay addresses exist for this hospital yet.</Text>
+        </View>
+      ) : (
+        <>
+          <View style={styles.mapCard}>
+            <MapView ref={mapRef} style={styles.map} initialRegion={DEFAULT_REGION}>
+              {mapped.map((row) => {
+                const size = markerSize(row.incidence, maxIncidence);
+                return (
+                  <Marker
+                    key={row.key}
+                    coordinate={{ latitude: row.latitude as number, longitude: row.longitude as number }}
+                    tracksViewChanges={false}
+                  >
+                    <View
+                      style={[
+                        styles.dot,
+                        { width: size * 2, height: size * 2, borderRadius: size, backgroundColor: LEVEL_COLORS[row.level] },
+                      ]}
+                    />
+                    <Callout>
+                      <View style={styles.callout}>
+                        <Text style={styles.calloutTitle}>{row.label}</Text>
+                        <Text style={styles.calloutText}>{row.level} · {row.cases} new case{row.cases === 1 ? "" : "s"}</Text>
+                        <Text style={styles.calloutText}>Incidence / 100k: {formatNumber(row.incidence)}</Text>
+                      </View>
+                    </Callout>
+                  </Marker>
                 );
-              }}
-            >
-              <View style={styles.markerIcon}>
-                <Text style={styles.markerIconText}>
-                  H
-                </Text>
+              })}
+              {hospital && hasCoordinates(hospital) ? (
+                <Marker
+                  coordinate={{ latitude: hospital.latitude as number, longitude: hospital.longitude as number }}
+                  title="Your hospital"
+                  description={hospital.name}
+                  pinColor="#2563eb"
+                />
+              ) : null}
+            </MapView>
+          </View>
+
+          <View style={styles.legend}>
+            {LEGEND.map((item) => (
+              <View key={item.label} style={styles.legendItem}>
+                <View style={[styles.legendDot, { backgroundColor: item.color }]} />
+                <Text style={styles.legendText}>{item.label}</Text>
               </View>
-
-              <View style={styles.hospitalInfo}>
-                <Text style={styles.hospitalName}>
-                  {hospital.hospital_name}
-                </Text>
-                <Text style={styles.address}>
-                  {hospital.address}
-                </Text>
-              </View>
-
-              <Text style={styles.viewText}>View</Text>
-            </Pressable>
-          ))
-        )}
-      </View>
-
-      {unmappedHospitals.length > 0 && (
-        <View style={styles.listSection}>
-          <Text style={styles.sectionTitle}>
-            Locations Not Yet Mapped
+            ))}
+          </View>
+          <Text style={styles.caption}>
+            Tap a marker for details. Colours show relative hospital-recorded incidence, not clinical severity.
           </Text>
-
-          <Text style={styles.warningText}>
-            These hospitals have missing or invalid
-            coordinates.
-          </Text>
-
-          {unmappedHospitals.map((hospital) => (
-            <View
-              key={hospital.hospital_id}
-              style={styles.unmappedCard}
-            >
-              <Text style={styles.hospitalName}>
-                {hospital.hospital_name}
-              </Text>
-              <Text style={styles.address}>
-                {hospital.address}
-              </Text>
-            </View>
-          ))}
-        </View>
+        </>
       )}
     </ScrollView>
   );
 }
 
 const styles = StyleSheet.create({
-  screen: {
-    flex: 1,
-    backgroundColor: "#f8fafc",
+  center: { flex: 1, justifyContent: "center", alignItems: "center", backgroundColor: "#f8fafc", gap: 10 },
+  container: { flex: 1, backgroundColor: "#f8fafc" },
+  content: { padding: 20, paddingTop: 56, paddingBottom: 32 },
+  eyebrow: { fontSize: 11, fontWeight: "800", letterSpacing: 1.5, color: "#2563eb" },
+  title: { fontSize: 24, fontWeight: "800", color: "#0f172a", marginTop: 6 },
+  metaRow: { flexDirection: "row", alignItems: "center", gap: 10, marginTop: 12 },
+  monthChip: {
+    flexDirection: "row", alignItems: "center", gap: 5, paddingHorizontal: 12, paddingVertical: 7,
+    borderRadius: 999, backgroundColor: "#2563eb",
   },
-
-  content: {
-    padding: 20,
-    paddingTop: 55,
-    paddingBottom: 36,
+  monthText: { fontSize: 12, fontWeight: "700", color: "#ffffff" },
+  muted: { flexShrink: 1, fontSize: 13, color: "#64748b" },
+  caption: { fontSize: 11, lineHeight: 16, color: "#64748b", marginTop: 8 },
+  warning: {
+    flexDirection: "row", alignItems: "center", gap: 8, backgroundColor: "#fffbeb",
+    borderColor: "#fde68a", borderWidth: 1, borderRadius: 12, padding: 12, marginTop: 14,
   },
-
-  center: {
-    flex: 1,
-    justifyContent: "center",
-    alignItems: "center",
-    padding: 24,
-    backgroundColor: "#f8fafc",
-  },
-
-  loadingText: {
-    marginTop: 12,
-    color: "#64748b",
-  },
-
-  title: {
-    fontSize: 27,
-    fontWeight: "bold",
-    color: "#0f172a",
-  },
-
-  subtitle: {
-    marginTop: 8,
-    fontSize: 14,
-    lineHeight: 21,
-    color: "#64748b",
-  },
-
-  statsRow: {
-    flexDirection: "row",
-    gap: 12,
-    marginTop: 22,
-    marginBottom: 18,
-  },
-
-  statCard: {
-    flex: 1,
-    padding: 16,
-    borderRadius: 12,
-    backgroundColor: "#ffffff",
-    elevation: 2,
-  },
-
-  statNumber: {
-    fontSize: 26,
-    fontWeight: "bold",
-    color: "#2563eb",
-  },
-
-  statLabel: {
-    marginTop: 4,
-    fontSize: 12,
-    color: "#64748b",
-  },
-
-  mapCard: {
-    overflow: "hidden",
-    borderRadius: 14,
-    backgroundColor: "#e2e8f0",
-    elevation: 2,
-  },
-
-  map: {
-    width: "100%",
-    height: 340,
-  },
-
-  callout: {
-    width: 200,
-    padding: 6,
-  },
-
-  calloutTitle: {
-    fontSize: 14,
-    fontWeight: "bold",
-    color: "#0f172a",
-  },
-
-  calloutAddress: {
-    marginTop: 4,
-    fontSize: 12,
-    color: "#64748b",
-  },
-
-  calloutHint: {
-    marginTop: 6,
-    fontSize: 11,
-    color: "#2563eb",
-  },
-
-  selectedCard: {
-    marginTop: 18,
-    padding: 18,
-    borderRadius: 12,
-    backgroundColor: "#ffffff",
-    elevation: 2,
-  },
-
-  listSection: {
-    marginTop: 26,
-  },
-
-  sectionTitle: {
-    fontSize: 19,
-    fontWeight: "bold",
-    color: "#0f172a",
-    marginBottom: 12,
-  },
-
-  hospitalCard: {
-    flexDirection: "row",
-    alignItems: "center",
-    padding: 14,
-    marginBottom: 10,
-    borderRadius: 12,
-    backgroundColor: "#ffffff",
-    elevation: 1,
-  },
-
-  markerIcon: {
-    width: 42,
-    height: 42,
-    borderRadius: 21,
-    backgroundColor: "#dbeafe",
-    justifyContent: "center",
-    alignItems: "center",
-    marginRight: 12,
-  },
-
-  markerIconText: {
-    fontSize: 17,
-    fontWeight: "bold",
-    color: "#2563eb",
-  },
-
-  hospitalInfo: {
-    flex: 1,
-  },
-
-  hospitalName: {
-    fontSize: 15,
-    fontWeight: "bold",
-    color: "#0f172a",
-  },
-
-  address: {
-    marginTop: 5,
-    fontSize: 12,
-    lineHeight: 18,
-    color: "#64748b",
-  },
-
-  viewText: {
-    marginLeft: 8,
-    fontSize: 13,
-    fontWeight: "600",
-    color: "#2563eb",
-  },
-
-  coordinates: {
-    marginTop: 8,
-    fontSize: 13,
-    color: "#475569",
-  },
-
-  clearButton: {
-    alignSelf: "flex-start",
-    marginTop: 16,
-    paddingVertical: 9,
-    paddingHorizontal: 14,
-    borderRadius: 8,
-    backgroundColor: "#eff6ff",
-  },
-
-  clearButtonText: {
-    fontSize: 13,
-    fontWeight: "600",
-    color: "#2563eb",
-  },
-
+  warningText: { flex: 1, fontSize: 12, color: "#92400e" },
   emptyCard: {
-    padding: 20,
-    borderRadius: 12,
-    backgroundColor: "#ffffff",
+    backgroundColor: "#ffffff", borderRadius: 14, borderWidth: 1, borderStyle: "dashed",
+    borderColor: "#cbd5e1", padding: 16, marginTop: 14,
   },
-
-  emptyTitle: {
-    fontSize: 16,
-    fontWeight: "bold",
-    color: "#0f172a",
-  },
-
-  emptyText: {
-    marginTop: 8,
-    fontSize: 14,
-    lineHeight: 21,
-    color: "#64748b",
-  },
-
-  warningText: {
-    marginBottom: 12,
-    fontSize: 13,
-    lineHeight: 20,
-    color: "#92400e",
-  },
-
-  unmappedCard: {
-    padding: 14,
-    marginBottom: 10,
-    borderRadius: 12,
-    backgroundColor: "#fff7ed",
-  },
-
-  errorTitle: {
-    fontSize: 18,
-    fontWeight: "bold",
-    color: "#b91c1c",
-    marginBottom: 8,
-  },
-
-  errorText: {
-    textAlign: "center",
-    color: "#64748b",
-  },
+  mapCard: { height: 520, borderRadius: 16, overflow: "hidden", marginTop: 14, borderWidth: 1, borderColor: "#e2e8f0" },
+  map: { flex: 1 },
+  dot: { borderColor: "#ffffff", borderWidth: 1, opacity: 0.85 },
+  callout: { width: 220, padding: 4 },
+  calloutTitle: { fontSize: 13, fontWeight: "800", color: "#0f172a", marginBottom: 4 },
+  calloutText: { fontSize: 12, color: "#334155" },
+  legend: { flexDirection: "row", flexWrap: "wrap", gap: 10, marginTop: 12 },
+  legendItem: { flexDirection: "row", alignItems: "center", gap: 5 },
+  legendDot: { width: 10, height: 10, borderRadius: 5 },
+  legendText: { fontSize: 11, color: "#475569" },
 });

@@ -1,6 +1,11 @@
 # streamlit_app/pages/physician/physician_patient_records.py
 
 import streamlit as st
+# LUNGSIGHT_GEOSPATIAL_RECORDS_FIX_20261118
+from backend.backend_utils.examination_record_utils import (
+    is_finalized_examination_record, finalized_examination_records,
+)
+import streamlit.components.v1 as components
 from datetime import datetime, date
 from zoneinfo import ZoneInfo
 
@@ -27,7 +32,18 @@ from streamlit_app.components.xray_comparison import (
     show_xray_comparison,
 )
 
+from backend.backend_utils.lab_request_utils import (
+    get_requests_for_examination,
+    get_requests_for_follow_up,
+    signed_lab_document_url,
+)
+
 from shared.assets import load_css
+
+# Share the existing hospital-branded X-ray print report with Medical Records.
+from streamlit_app.pages.system_administrator.manage_medical_records import (
+    trigger_print_report,
+)
 
 
 # ============================================================
@@ -213,6 +229,41 @@ def admission_status_badge(exam):
         return ("Admission Decision", "amber")
     return None
 
+def get_latest_patient_record_exam(examinations):
+    """
+    Return the newest finalized General Consult or
+    Follow-Up Examination.
+
+    Excludes inpatient rounds and unfinished examinations.
+    Does not require a CURB-65 or manual severity assessment.
+    """
+
+    eligible = [
+        exam
+        for exam in (examinations or [])
+        if is_finalized_examination_record(exam)
+    ]
+
+    if not eligible:
+        return None
+
+    def exam_sort_key(exam):
+        exam_date = parse_datetime(
+            exam.get("examination_date")
+            or exam.get("created_at")
+        )
+
+        created_at = parse_datetime(
+            exam.get("created_at")
+        )
+
+        return (
+            exam_date.timestamp() if exam_date else 0,
+            created_at.timestamp() if created_at else 0,
+            str(exam.get("examination_id") or ""),
+        )
+
+    return max(eligible, key=exam_sort_key)
 
 # ============================================================
 # NAVIGATION
@@ -260,16 +311,99 @@ def load_patient_rows():
 
     if role_id == ROLE_SUPERADMIN:
         filter_hospital = None
+
     elif role_id in DOCTOR_ROLES or role_id == ROLE_HOSPITAL_ADMIN:
         filter_hospital = hospital_id
+
     else:
         return []
 
     try:
-        rows = get_completed_patients_with_latest_ai(hospital_id=filter_hospital) or []
-        return rows
+        rows = (
+            get_completed_patients_with_latest_ai(
+                hospital_id=filter_hospital
+            )
+            or []
+        )
+
+        updated_rows = []
+
+        for original_row in rows:
+            row = original_row.copy()
+
+            patient = row.get("patient") or {}
+            patient_id = patient.get("patient_id")
+
+            if not patient_id:
+                updated_rows.append(row)
+                continue
+
+            # Fetch this patient's complete examination history.
+            examinations = (
+                get_examinations_by_patient(patient_id)
+                or []
+            )
+
+            # Use the same latest-examination rule
+            # as the Patient Overview.
+            latest_exam = get_latest_patient_record_exam(
+                examinations
+            )
+
+            if latest_exam:
+                row["examination_id"] = (
+                    latest_exam.get("examination_id")
+                )
+
+                row["examination_date"] = (
+                    latest_exam.get("examination_date")
+                    or latest_exam.get("created_at")
+                )
+
+                row["examination_type"] = (
+                    display_exam_type(latest_exam)
+                )
+
+                row["curb65_score"] = (
+                    latest_exam.get("curb65_score")
+                )
+
+                row["severity_status"] = (
+                    latest_exam.get("severity_status")
+                )
+
+            else:
+                # Do not show outdated severity values
+                # from a different examination.
+                row["examination_id"] = None
+                row["examination_date"] = None
+                row["examination_type"] = None
+                row["curb65_score"] = None
+                row["severity_status"] = None
+
+            # Preserve AI findings from the original query.
+            updated_rows.append(row)
+
+        # Sort patients by their actual latest examination.
+        updated_rows.sort(
+            key=lambda row: (
+                parse_datetime(
+                    row.get("examination_date")
+                ).timestamp()
+                if parse_datetime(
+                    row.get("examination_date")
+                )
+                else 0
+            ),
+            reverse=True,
+        )
+
+        return updated_rows
+
     except Exception as error:
-        st.error(f"Failed to load patient records: {error}")
+        st.error(
+            f"Failed to load patient records: {error}"
+        )
         return []
 
 
@@ -388,7 +522,7 @@ def render_patient_list(rows):
 def count_category_items(patient):
     patient_id = patient.get("patient_id")
     exams = get_examinations_by_patient(patient_id) or []
-    eligible = [e for e in exams if e.get("status") in ("Completed", "Admitted", "Discharged")]
+    eligible = finalized_examination_records(exams)
     general, follow_ups, _rounds = split_examination_history(eligible)
     records = get_medical_records_by_patient(patient_id) or []
     return {
@@ -413,7 +547,15 @@ def render_category_card(patient, category, title, icon, count):
 
 
 def render_patient_overview(patient):
-    if st.button("Back to Patient Records", key="pr_back_to_list", icon=":material/arrow_back:"):
+    # ============================================================
+    # BACK NAVIGATION
+    # ============================================================
+
+    if st.button(
+        "Back to Patient Records",
+        key="pr_back_to_list",
+        icon=":material/arrow_back:",
+    ):
         back_to_records_list()
 
     st.markdown(
@@ -424,9 +566,10 @@ def render_patient_overview(patient):
         unsafe_allow_html=True,
     )
 
-    # --------------------------------------------
-    # X-RAY COMPARISON
-    # --------------------------------------------
+    # ============================================================
+    # PATIENT AND HOSPITAL INFORMATION
+    # ============================================================
+
     patient_id = patient.get("patient_id")
     hospital_id = current_hospital_id()
 
@@ -436,10 +579,17 @@ def render_patient_overview(patient):
         else hospital_id
     )
 
+    # ============================================================
+    # X-RAY COMPARISON
+    # ============================================================
+
     try:
-        xray_history = get_patient_xray_history(
-            patient_id,
-            hospital_id=scoped_hospital_id,
+        xray_history = (
+            get_patient_xray_history(
+                patient_id,
+                hospital_id=scoped_hospital_id,
+            )
+            or []
         )
     except Exception:
         xray_history = []
@@ -457,84 +607,334 @@ def render_patient_overview(patient):
                 hospital_id=scoped_hospital_id,
             )
 
+    # ============================================================
+    # PATIENT INFORMATION
+    # ============================================================
+
     st.markdown(
         "<div class='pr-hero-card'>"
         "<p class='pr-hero-eyebrow'>Patient Information</p>"
         f"<p class='pr-hero-name'>{patient_name(patient)}</p>"
+
         "<div class='pr-hero-row'>"
-        f"<span>Patient ID</span><b>{patient_code(patient)}</b>"
+        f"<span>Patient ID</span>"
+        f"<b>{patient_code(patient)}</b>"
         "</div>"
+
         "<div class='pr-hero-row'>"
         "<span>Age / Gender</span>"
-        f"<b>{calculate_age(patient.get('date_of_birth'))} / {patient.get('sex') or '—'}</b>"
+        f"<b>{calculate_age(patient.get('date_of_birth'))} / "
+        f"{patient.get('sex') or '—'}</b>"
         "</div>"
+
         "<div class='pr-hero-row'>"
         "<span>Contact</span>"
         f"<b>{patient.get('contact_number') or '—'}</b>"
         "</div>"
+
         "</div>",
         unsafe_allow_html=True,
     )
 
-    exams = get_examinations_by_patient(patient.get("patient_id")) or []
-    latest = get_latest_severity(exams)
-    alert_level, alert_msg = get_severity_alert(exams, latest)
+    # ============================================================
+    # LATEST SEVERITY ASSESSMENT
+    # ============================================================
+    #
+    # IMPORTANT:
+    #
+    # Use the SAME examination-selection helper used by
+    # load_patient_rows().
+    #
+    # This ensures the Patient Records table and Patient
+    # Overview display information from the same examination.
+    #
+    # Eligible examinations:
+    # - Completed General Consultation
+    # - Completed Follow-Up Examination
+    # - Admitted / Discharged examinations
+    #
+    # Excluded:
+    # - Pending examinations
+    # - Inpatient rounds
+    #
+    # Do not fall back to an older examination simply
+    # because the latest examination has no severity score.
+    # ============================================================
 
-    curb_score = latest.get("curb65_score") if latest else None
-    phys_sev = latest.get("severity_status") if latest else None
+    try:
+        exams = (
+            get_examinations_by_patient(patient_id)
+            or []
+        )
+    except Exception as error:
+        st.error(
+            f"Failed to load examination history: {error}"
+        )
+        return
+
+    latest = get_latest_patient_record_exam(exams)
+
+    # ============================================================
+    # SEVERITY ALERT
+    # ============================================================
+
+    if latest:
+        alert_level, alert_msg = get_severity_alert(
+            exams,
+            latest,
+        )
+    else:
+        alert_level, alert_msg = None, None
+
+    # ============================================================
+    # LATEST EXAMINATION TYPE AND DATE
+    # ============================================================
+
+    if latest:
+        latest_exam_type = display_exam_type(latest)
+
+        latest_exam_date = format_date_only(
+            latest.get("examination_date")
+            or latest.get("created_at")
+        )
+
+        latest_exam_label = (
+            f"{latest_exam_type} · {latest_exam_date}"
+        )
+
+    else:
+        latest_exam_label = "No finalized examination"
+
+    # ============================================================
+    # CURB-65 ASSESSMENT
+    # ============================================================
+
+    curb_score = (
+        latest.get("curb65_score")
+        if latest
+        else None
+    )
+
+    try:
+        curb_score = (
+            int(curb_score)
+            if curb_score is not None
+            else None
+        )
+    except (TypeError, ValueError):
+        curb_score = None
 
     if curb_score is not None:
-        if curb_score <= 1: curb_tone, curb_label = "green", "Low Risk"
-        elif curb_score == 2: curb_tone, curb_label = "amber", "Moderate Risk"
-        else: curb_tone, curb_label = "red", "High Risk"
-        curb_pill = pill(f"Score: {curb_score} - {curb_label}", curb_tone)
-    else:
-        curb_pill = pill("Not Assessed", "slate")
 
-    if phys_sev and phys_sev != "Not Assessed":
-        if "Low" in phys_sev: phys_tone = "green"
-        elif "Moderate" in phys_sev: phys_tone = "amber"
-        elif "High" in phys_sev: phys_tone = "red"
-        else: phys_tone = "slate"
-        phys_pill = pill(phys_sev, phys_tone)
+        if curb_score <= 1:
+            curb_tone = "green"
+            curb_label = "Low Risk"
+
+        elif curb_score == 2:
+            curb_tone = "amber"
+            curb_label = "Moderate Risk"
+
+        else:
+            curb_tone = "red"
+            curb_label = "High Risk"
+
+        curb_pill = pill(
+            f"Score: {curb_score} - {curb_label}",
+            curb_tone,
+        )
+
     else:
-        phys_pill = pill("Not Assessed", "slate")
+        curb_pill = pill(
+            "Not Assessed",
+            "slate",
+        )
+
+    # ============================================================
+    # PHYSICIAN MANUAL SEVERITY
+    # ============================================================
+
+    phys_sev = (
+        latest.get("severity_status")
+        if latest
+        else None
+    )
+
+    phys_sev = str(phys_sev or "").strip()
+
+    if (
+        phys_sev
+        and phys_sev.lower() != "not assessed"
+    ):
+
+        normalized_severity = phys_sev.lower()
+
+        if "low" in normalized_severity:
+            phys_tone = "green"
+
+        elif "moderate" in normalized_severity:
+            phys_tone = "amber"
+
+        elif "high" in normalized_severity:
+            phys_tone = "red"
+
+        else:
+            phys_tone = "slate"
+
+        phys_pill = pill(
+            phys_sev,
+            phys_tone,
+        )
+
+    else:
+        phys_pill = pill(
+            "Not Assessed",
+            "slate",
+        )
+
+    # ============================================================
+    # SEVERITY ALERT
+    # ============================================================
 
     alert_html = ""
+
     if alert_level == "warning":
-        alert_html = f"<div style='margin-top: 1rem; padding: 0.75rem; background: #FEE2E2; color: #B91C1C; border-radius: 8px; font-size: 0.8rem; font-weight: 500;'>{alert_msg}</div>"
+        alert_html = (
+            "<div style='"
+            "margin-top:1rem;"
+            "padding:0.75rem;"
+            "background:#FEE2E2;"
+            "color:#B91C1C;"
+            "border-radius:8px;"
+            "font-size:0.8rem;"
+            "font-weight:500;"
+            "'>"
+            f"{alert_msg or ''}"
+            "</div>"
+        )
+
     elif alert_level == "info":
-        alert_html = f"<div style='margin-top: 1rem; padding: 0.75rem; background: #E8F4F6; color: #0F7C88; border-radius: 8px; font-size: 0.8rem; font-weight: 500;'>{alert_msg}</div>"
+        alert_html = (
+            "<div style='"
+            "margin-top:1rem;"
+            "padding:0.75rem;"
+            "background:#E8F4F6;"
+            "color:#0F7C88;"
+            "border-radius:8px;"
+            "font-size:0.8rem;"
+            "font-weight:500;"
+            "'>"
+            f"{alert_msg or ''}"
+            "</div>"
+        )
+
+    # ============================================================
+    # RENDER LATEST SEVERITY ASSESSMENT
+    # ============================================================
 
     st.markdown(
         "<div class='pr-hero-card'>"
-        "<p class='pr-hero-eyebrow'>Latest Severity Assessment</p>"
-        f"<p class='pr-hero-name' style='font-size:0.9rem; color:#5A6F7F; margin-bottom:0.75rem; font-weight:500;'>Based on examination: {format_date_only(latest.get('examination_date')) if latest else 'None'}</p>"
-        "<div style='display: flex; gap: 2rem; margin-top: 0.5rem;'>"
-        "<div style='flex: 1;'>"
-        "<p style='color:#0F7C88; font-weight:700; font-size:0.75rem; text-transform:uppercase; margin-bottom:0.25rem;'>CURB-65 (Calculated)</p>"
+
+        "<p class='pr-hero-eyebrow'>"
+        "Latest Severity Assessment"
+        "</p>"
+
+        "<p class='pr-hero-name' style='"
+        "font-size:0.9rem;"
+        "color:#5A6F7F;"
+        "margin-bottom:0.75rem;"
+        "font-weight:500;"
+        "'>"
+        f"Based on examination: {latest_exam_label}"
+        "</p>"
+
+        "<div style='"
+        "display:flex;"
+        "gap:2rem;"
+        "margin-top:0.5rem;"
+        "'>"
+
+        # CURB-65
+        "<div style='flex:1;'>"
+        "<p style='"
+        "color:#0F7C88;"
+        "font-weight:700;"
+        "font-size:0.75rem;"
+        "text-transform:uppercase;"
+        "margin-bottom:0.25rem;"
+        "'>"
+        "CURB-65 (Calculated)"
+        "</p>"
         f"<div>{curb_pill}</div>"
         "</div>"
-        "<div style='flex: 1;'>"
-        "<p style='color:#B45309; font-weight:700; font-size:0.75rem; text-transform:uppercase; margin-bottom:0.25rem;'>Physician Manual (Clinical)</p>"
+
+        # Physician Manual Severity
+        "<div style='flex:1;'>"
+        "<p style='"
+        "color:#B45309;"
+        "font-weight:700;"
+        "font-size:0.75rem;"
+        "text-transform:uppercase;"
+        "margin-bottom:0.25rem;"
+        "'>"
+        "Physician Manual (Clinical)"
+        "</p>"
         f"<div>{phys_pill}</div>"
         "</div>"
+
         "</div>"
+
         f"{alert_html}"
+
         "</div>",
         unsafe_allow_html=True,
     )
 
-    st.markdown("<p class='pr-section-label'>Select a category to review</p>", unsafe_allow_html=True)
+    # ============================================================
+    # PATIENT RECORD CATEGORIES
+    # ============================================================
+
+    st.markdown(
+        "<p class='pr-section-label'>"
+        "Select a category to review"
+        "</p>",
+        unsafe_allow_html=True,
+    )
 
     counts = count_category_items(patient)
-    col1, col2, col3 = st.columns(3, gap="medium")
+
+    col1, col2, col3 = st.columns(
+        3,
+        gap="medium",
+    )
+
     with col1:
-        render_category_card(patient, CATEGORY_GENERAL, "General Consults", "clinical_notes", counts[CATEGORY_GENERAL])
+        render_category_card(
+            patient,
+            CATEGORY_GENERAL,
+            "General Consults",
+            "clinical_notes",
+            counts[CATEGORY_GENERAL],
+        )
+
     with col2:
-        render_category_card(patient, CATEGORY_FOLLOWUP, "Follow-Up Examinations", "event_repeat", counts[CATEGORY_FOLLOWUP])
+        render_category_card(
+            patient,
+            CATEGORY_FOLLOWUP,
+            "Follow-Up Examinations",
+            "event_repeat",
+            counts[CATEGORY_FOLLOWUP],
+        )
+
     with col3:
-        render_category_card(patient, CATEGORY_EXTERNAL, "External Records", "folder_shared", counts[CATEGORY_EXTERNAL])
+        render_category_card(
+            patient,
+            CATEGORY_EXTERNAL,
+            "External Records",
+            "folder_shared",
+            counts[CATEGORY_EXTERNAL],
+        )
+
+
 
 
 # ============================================================
@@ -631,7 +1031,7 @@ def render_category_list(patient, category):
     patient_id = patient.get("patient_id")
     if category in (CATEGORY_GENERAL, CATEGORY_FOLLOWUP):
         exams = get_examinations_by_patient(patient_id) or []
-        eligible = [e for e in exams if e.get("status") in ("Completed", "Admitted", "Discharged")]
+        eligible = finalized_examination_records(exams)
         general, follow_ups, _rounds = split_examination_history(eligible)
         items = general if category == CATEGORY_GENERAL else follow_ups
         if not items:
@@ -1005,9 +1405,270 @@ def render_inpatient_timeline(exam):
             pass
 
 
+# ============================================================
+# LABORATORY REQUESTS & RESULTS
+# ============================================================
+
+
+def _laboratory_document_kind(document):
+    """Determine whether the uploaded result supports an inline preview."""
+
+    filename = str(document.get("original_filename") or "").lower()
+    content_type = str(document.get("content_type") or "").lower()
+
+    if content_type.startswith("image/") or filename.endswith(
+        (".png", ".jpg", ".jpeg", ".webp")
+    ):
+        return "image"
+
+    if content_type == "application/pdf" or filename.endswith(".pdf"):
+        return "pdf"
+
+    return "other"
+
+
+def _get_examination_lab_requests(exam, actor_id):
+    """Load orders for an examination and attach their follow-up documents."""
+
+    examination_id = exam.get("examination_id")
+
+    if not examination_id:
+        return []
+
+    requests = get_requests_for_examination(examination_id, actor_id) or []
+
+    # A follow-up identifier may be present on the examination itself or
+    # on individual laboratory orders, depending on the backend response.
+    examination_follow_up_id = exam.get("follow_up_id")
+    follow_up_cache = {}
+
+    for request in requests:
+        follow_up_id = (
+            request.get("follow_up_id")
+            or examination_follow_up_id
+        )
+
+        request["_resolved_follow_up_id"] = follow_up_id
+        request["_result_documents"] = request.get("documents") or []
+
+        if not follow_up_id:
+            continue
+
+        if follow_up_id not in follow_up_cache:
+            follow_up_cache[follow_up_id] = (
+                get_requests_for_follow_up(follow_up_id, actor_id) or []
+            )
+
+        request_id = str(request.get("lab_request_id"))
+
+        matching_request = next(
+            (
+                item
+                for item in follow_up_cache[follow_up_id]
+                if str(item.get("lab_request_id")) == request_id
+            ),
+            None,
+        )
+
+        if matching_request is not None:
+            request["_result_documents"] = (
+                matching_request.get("documents") or []
+            )
+
+    return requests
+
+
+@st.dialog("Laboratory Result", width="large")
+def show_examination_lab_result_dialog(request, actor_id):
+    """Preview an individual laboratory order's uploaded documents."""
+
+    test_type = request.get("test_type") or "Laboratory Test"
+    documents = request.get("_result_documents") or []
+    request_id = str(request.get("lab_request_id") or "unknown")
+
+    st.subheader(test_type)
+    st.caption("Laboratory results and supporting documents · Read only")
+
+    if not documents:
+        st.info("No laboratory result documents have been uploaded yet.")
+        return
+
+    document_options = {
+        str(document.get("document_id")): document
+        for document in documents
+        if document.get("document_id")
+    }
+
+    if not document_options:
+        st.info("No accessible laboratory documents were found.")
+        return
+
+    def _document_label(document_id):
+        document = document_options[document_id]
+        filename = document.get("original_filename") or "Laboratory Result"
+        uploaded_at = str(document.get("uploaded_at") or "")[:16]
+
+        if uploaded_at:
+            return f"{filename} — {uploaded_at.replace('T', ' ')}"
+
+        return filename
+
+    selected_document_id = st.selectbox(
+        "Choose a document",
+        options=list(document_options),
+        format_func=_document_label,
+        key=f"pr_lab_document_{request_id}",
+    )
+
+    selected_document = document_options[selected_document_id]
+    filename = selected_document.get("original_filename") or "Laboratory Result"
+
+    try:
+        signed_url = signed_lab_document_url(
+            selected_document_id,
+            actor_id,
+        )
+    except Exception as error:
+        st.error(f"Unable to access laboratory document: {error}")
+        return
+
+    if not signed_url:
+        st.warning("The selected document is currently unavailable.")
+        return
+
+    document_kind = _laboratory_document_kind(selected_document)
+
+    st.markdown(f"**{filename}**")
+
+    if document_kind == "image":
+        st.image(
+            signed_url,
+            caption=filename,
+            use_container_width=True,
+        )
+
+    elif document_kind == "pdf":
+        from html import escape
+
+        safe_url = escape(signed_url, quote=True)
+
+        components.html(
+            f'<iframe src="{safe_url}" width="100%" height="540" '
+            'style="border:1px solid #e2e8f0; border-radius:10px;" '
+            'title="Laboratory PDF Result"></iframe>',
+            height=560,
+            scrolling=False,
+        )
+
+    else:
+        st.info("Preview is unavailable for this document type.")
+
+    st.link_button(
+        "Open Original File",
+        signed_url,
+        icon=":material/open_in_new:",
+    )
+
+
+def render_examination_lab_results(exam):
+    """Display laboratory orders associated with the selected examination."""
+
+    st.divider()
+
+    section_title(
+        "Laboratory Requests & Results",
+        "Tests ordered for this examination and their uploaded results.",
+    )
+
+    actor_id = current_user().get("user_id")
+
+    if not actor_id:
+        st.warning("Unable to identify the current user for laboratory access.")
+        return
+
+    try:
+        requests = _get_examination_lab_requests(exam, actor_id)
+    except Exception as error:
+        st.error(f"Unable to load laboratory requests: {error}")
+        return
+
+    if not requests:
+        st.caption("No laboratory requests are associated with this examination.")
+        return
+
+    for request in requests:
+        request_id = str(request.get("lab_request_id") or "unknown")
+        test_type = request.get("test_type") or "Laboratory Test"
+        documents = request.get("_result_documents") or []
+        status = request.get("status") or "Pending"
+
+        with st.container(border=True):
+            info_col, action_col = st.columns(
+                [3, 1],
+                vertical_alignment="center",
+            )
+
+            with info_col:
+                st.markdown(f"**{test_type}**")
+
+                if documents:
+                    st.caption(
+                        f"Result Uploaded · {len(documents)} document(s)"
+                    )
+                else:
+                    st.caption(f"{status} · No uploaded result")
+
+            with action_col:
+                if documents:
+                    if st.button(
+                        "View Result",
+                        icon=":material/visibility:",
+                        key=f"pr_lab_view_{request_id}",
+                        width="stretch",
+                    ):
+                        show_examination_lab_result_dialog(
+                            request,
+                            actor_id,
+                        )
+                else:
+                    st.button(
+                        "Awaiting Result",
+                        key=f"pr_lab_pending_{request_id}",
+                        disabled=True,
+                        width="stretch",
+                    )
+
+
 def render_examination_report(patient, exam):
-    if st.button("Back to Records", key="pr_back_to_category", icon=":material/arrow_back:"):
-        back_to_category()
+    # The print report is identical in Physician and Medical Records portals.
+    back_col, print_col, _ = st.columns([2, 2, 6], vertical_alignment="center")
+    with back_col:
+        if st.button(
+            "Back to Records",
+            key="pr_back_to_category",
+            icon=":material/arrow_back:",
+            width="stretch",
+        ):
+            back_to_category()
+    with print_col:
+        if st.button(
+            "Print Result",
+            key="pr_print_result",
+            icon=":material/print:",
+            type="primary",
+            width="stretch",
+        ):
+            examination_id = exam.get("examination_id")
+            try:
+                request = get_xray_request_by_examination(examination_id)
+                ai_result = None
+                if request:
+                    images = get_xray_images_by_request(request["request_id"]) or []
+                    if images:
+                        ai_result = get_xray_ai_result(images[0].get("image_id"))
+                trigger_print_report(patient, exam, request or {}, ai_result)
+            except Exception as error:
+                st.error(f"Could not prepare the X-ray report: {error}")
     render_admission_banner(exam)
     exam_date = exam.get("examination_date") or exam.get("created_at")
     st.markdown(
@@ -1042,6 +1703,7 @@ def render_examination_report(patient, exam):
         render_xray_analysis(exam)
         render_ai_summary(ai, ai_findings, pneumonia_type, ai_conf)
     render_inpatient_timeline(exam)
+    render_examination_lab_results(exam)
 
 
 # ============================================================

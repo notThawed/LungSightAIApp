@@ -1,8 +1,13 @@
+# LUNGSIGHT_AUTO_COORDS_PATCH_20261126
+# LUNGSIGHT_PSGC_NO_MANUAL_GEO_V2
 from datetime import datetime, timezone
 
 from backend.supabase_client import admin_supabase
 from backend.fetches import generate_patient_id
 from backend import audit
+from backend.backend_utils.auth_redirect_config import get_auth_redirect_url
+from backend.backend_utils.password_policy import validate_strong_password
+from backend.geospatial_backend.barangay_geocoding import prepare_patient_coordinates
 
 
 def _audit_previous(table, key, value, columns):
@@ -40,6 +45,7 @@ def create_user(
     contact_number,
     address,
     hospital_id,
+    address_fields=None,
 ):
     """
     Create a Supabase Auth user through invitation
@@ -59,10 +65,7 @@ def create_user(
             .invite_user_by_email(
                 email,
                 options={
-                    "redirect_to": (
-                        "https://notthawed.github.io/"
-                        "LungSightAuthRedirect/"
-                    ),
+                    "redirect_to": get_auth_redirect_url(),
                     "data": {
                         "first_name": first_name,
                         "last_name": last_name,
@@ -118,6 +121,8 @@ def create_user(
             "hospital_id": hospital_id,
             "is_active": True,
         }
+        if address_fields is not None:
+            profile_data.update(address_fields)
 
         profile_response = (
             admin_supabase
@@ -190,6 +195,7 @@ def update_user(
     contact_number,
     address,
     hospital_id=None,
+    address_fields=None,
 ):
     """
     Update both the Supabase Auth account
@@ -205,6 +211,11 @@ def update_user(
         # ------------------------------------------
         # UPDATE AUTH ACCOUNT
         # ------------------------------------------
+
+        if password:
+            password_ok, password_error = validate_strong_password(password)
+            if not password_ok:
+                return {"success": False, "message": password_error}
 
         auth_updates = {}
 
@@ -243,6 +254,8 @@ def update_user(
                 timezone.utc
             ).isoformat(),
         }
+        if address_fields is not None:
+            profile_data.update(address_fields)
 
         response = (
             admin_supabase
@@ -451,7 +464,23 @@ def create_patient(
     created_by=None,
     hospital_id=None,
     emergency_contact_relationship=None,
+    province=None,
+    city=None,
+    barangay_id=None,
+    barangay=None,
+    region=None,
+    psgc_region_code=None,
+    psgc_province_code=None,
+    psgc_city_code=None,
+    psgc_barangay_code=None,
+    purok=None,
+    street=None,
+    address_details=None,
+    latitude=None,
+    longitude=None,
+    location_precision=None,
 ):
+
     """
     Create a new patient.
     """
@@ -476,6 +505,20 @@ def create_patient(
             "religion": religion,
             "contact_number": contact_number,
             "address": address,
+            "region": region,
+            "province": province,
+            "city": city,
+            "barangay": barangay,
+            "psgc_region_code": psgc_region_code,
+            "psgc_province_code": psgc_province_code,
+            "psgc_city_code": psgc_city_code,
+            "psgc_barangay_code": psgc_barangay_code,
+            "purok": purok,
+            "street": street,
+            "address_details": address_details,
+            "latitude": latitude,
+            "longitude": longitude,
+            "location_precision": location_precision,
             "emergency_contact_name": (
                 emergency_contact_name
             ),
@@ -486,6 +529,9 @@ def create_patient(
             "hospital_id": hospital_id,
             "emergency_contact_relationship": emergency_contact_relationship,
         }
+
+        # PSGC-based barangay reference only; never geocode a patient's home.
+        patient_data = prepare_patient_coordinates(patient_data, db=admin_supabase)
 
         response = (
             admin_supabase
@@ -536,7 +582,23 @@ def update_patient(
     emergency_contact_no=None,
     emergency_contact_relationship=None,
     hospital_id=None,
+    province=None,
+    city=None,
+    barangay_id=None,
+    barangay=None,
+    region=None,
+    psgc_region_code=None,
+    psgc_province_code=None,
+    psgc_city_code=None,
+    psgc_barangay_code=None,
+    purok=None,
+    street=None,
+    address_details=None,
+    latitude=None,
+    longitude=None,
+    location_precision=None,
 ):
+
     """
     Update an existing patient.
     """
@@ -560,6 +622,20 @@ def update_patient(
             "religion": religion,
             "contact_number": contact_number,
             "address": address,
+            "region": region,
+            "province": province,
+            "city": city,
+            "barangay": barangay,
+            "psgc_region_code": psgc_region_code,
+            "psgc_province_code": psgc_province_code,
+            "psgc_city_code": psgc_city_code,
+            "psgc_barangay_code": psgc_barangay_code,
+            "purok": purok,
+            "street": street,
+            "address_details": address_details,
+            "latitude": latitude,
+            "longitude": longitude,
+            "location_precision": location_precision,
             "emergency_contact_name": (
                 emergency_contact_name
             ),
@@ -572,6 +648,21 @@ def update_patient(
                 timezone.utc
             ).isoformat(),
         }
+
+        # Read previous PSGC/coordinates to retain a verified point only
+        # when the patient's barangay has not changed.
+        previous_rows = (
+            admin_supabase.table("patients")
+            .select("psgc_barangay_code,latitude,longitude,location_precision")
+            .eq("patient_id", patient_id)
+            .limit(1)
+            .execute().data or []
+        )
+        if not previous_rows:
+            raise ValueError("Patient not found; coordinate-safe update cancelled")
+        patient_data = prepare_patient_coordinates(
+            patient_data, previous=previous_rows[0], db=admin_supabase
+        )
 
         response = (
             admin_supabase

@@ -22,19 +22,22 @@ export default function RoleTabsLayout() {
       />
 
       <Tabs.Screen
+        name="schedule"
+        options={{
+          title: "Schedule",
+          tabBarIcon: ({ color, size }) => (
+            <Ionicons name="calendar-outline" size={size} color={String(color)} />
+          ),
+        }}
+      />
+
+      <Tabs.Screen
         name="geospatial"
         options={{
           title: "Geospatial",
           tabBarIcon: ({ color, size }) => (
             <Ionicons name="map-outline" size={size} color={color} />
           ),
-        }}
-      />
-
-      <Tabs.Screen
-        name="notifications"
-        options={{
-          href: null,
         }}
       />
 

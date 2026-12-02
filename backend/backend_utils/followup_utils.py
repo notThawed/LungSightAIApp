@@ -1,5 +1,7 @@
 from datetime import date, datetime, time, timezone
 import json
+import io
+from PIL import Image, UnidentifiedImageError
 
 from backend.supabase_client import admin_supabase
 
@@ -264,6 +266,123 @@ def format_follow_up_examination_name(
         f"{sequence:03d}"
     )
 
+def resolve_follow_up_chain(patient_id, examination_id):
+    """
+    Resolve the parent General Consult and the most recent
+    preceding follow-up within that consultation's chain.
+
+    Returns:
+        (parent_general_consult_id, previous_follow_up_id)
+
+    Raises ValueError when the supplied examination cannot
+    be safely associated with a General Consult.
+    """
+    if not patient_id or not examination_id:
+        raise ValueError("Patient and examination IDs are required.")
+
+    exam_response = (
+        admin_supabase.table("examinations")
+        .select("examination_id, patient_id, examination_type")
+        .eq("examination_id", examination_id)
+        .eq("patient_id", patient_id)
+        .limit(1)
+        .execute()
+    )
+
+    examinations = exam_response.data or []
+
+    if not examinations:
+        raise ValueError("The examination was not found for this patient.")
+
+    examination = examinations[0]
+    exam_type = (examination.get("examination_type") or "").strip().lower()
+
+    if exam_type in ("general consult", "general consultation"):
+        # A newly selected General Consult starts its own chain.
+        parent_id = examination_id
+
+    elif exam_type.startswith("follow-up examination"):
+        # Find the appointment whose completed examination
+        # is the examination currently being reviewed.
+        linked_response = (
+            admin_supabase.table("follow_ups")
+            .select("follow_up_id, source_examination_id")
+            .eq("patient_id", patient_id)
+            .eq("follow_up_examination_id", examination_id)
+            .limit(1)
+            .execute()
+        )
+
+        linked_rows = linked_response.data or []
+
+        if not linked_rows:
+            raise ValueError(
+                "Cannot determine the original General Consult "
+                "for this follow-up examination."
+            )
+
+        parent_id = linked_rows[0]["source_examination_id"]
+
+    else:
+        raise ValueError(
+            "Follow-ups must originate from a General Consult "
+            "or an examination in an existing follow-up chain."
+        )
+
+    # Validate the resolved parent.
+    parent_response = (
+        admin_supabase.table("examinations")
+        .select("examination_id, examination_type, patient_id")
+        .eq("examination_id", parent_id)
+        .eq("patient_id", patient_id)
+        .limit(1)
+        .execute()
+    )
+
+    parents = parent_response.data or []
+
+    if not parents:
+        raise ValueError("Parent consultation could not be verified.")
+
+    parent_type = (
+        parents[0].get("examination_type") or ""
+    ).strip().lower()
+
+    if parent_type not in ("general consult", "general consultation"):
+        raise ValueError(
+            "The resolved parent is not a General Consult. "
+            "Existing records may require chain repair."
+        )
+
+    # Find the most recent appointment in this SAME chain.
+    previous_response = (
+        admin_supabase.table("follow_ups")
+        .select(
+            "follow_up_id, follow_up_date, "
+            "follow_up_time, status, created_at"
+        )
+        .eq("patient_id", patient_id)
+        .eq("source_examination_id", parent_id)
+        .order("created_at", desc=True)
+        .execute()
+    )
+
+    candidates = previous_response.data or []
+
+    # Exclude cancelled appointments from the chain predecessor.
+    candidates = [
+        row for row in candidates
+        if row.get("status") != "Cancelled"
+    ]
+
+    previous_id = (
+        candidates[0]["follow_up_id"]
+        if candidates else None
+    )
+
+    return parent_id, previous_id
+
+
 
 # ============================================================
 # CREATE FOLLOW-UP
@@ -278,47 +397,109 @@ def create_follow_up(
     created_by=None,
 ):
     """
-    Create a scheduled follow-up.
+    Create a scheduled follow-up appointment.
 
-    examination_id refers to the ORIGINAL examination
-    that resulted in the physician scheduling a follow-up.
+    Chain relationships:
 
-    The value is stored as:
+    source_examination_id:
+        Always references the ORIGINAL General Consult
+        that started this follow-up episode.
 
-        source_examination_id
+    previous_follow_up_id:
+        References the immediately preceding follow-up
+        appointment belonging to the SAME General Consult.
 
-    follow_up_examination_id remains NULL until the
-    patient actually returns and a new examination
-    is created for the follow-up visit.
+    follow_up_examination_id:
+        Remains NULL until the patient returns and staff
+        creates the actual Follow-Up Examination.
+
+    A new General Consult starts a separate follow-up
+    chain, even for the same patient.
     """
 
     try:
+        # ====================================================
+        # 1. VALIDATE REQUIRED INFORMATION
+        # ====================================================
+
+        if not patient_id:
+            return {
+                "success": False,
+                "message": "Patient ID is required.",
+            }
+
+        if not examination_id:
+            return {
+                "success": False,
+                "message": "Examination ID is required.",
+            }
+
+        if not follow_up_date:
+            return {
+                "success": False,
+                "message": "Follow-up date is required.",
+            }
 
         # ====================================================
-        # NORMALIZE DATE
+        # 2. NORMALIZE DATE AND TIME
         # ====================================================
 
         serialized_date = serialize_date(
             follow_up_date
         )
 
-        # ====================================================
-        # NORMALIZE TIME
-        # ====================================================
-
         serialized_time = serialize_time(
             follow_up_time
         )
 
-        follow_up_code = generate_follow_up_code()
-        if not follow_up_code:
+        # ====================================================
+        # 3. RESOLVE FOLLOW-UP CHAIN
+        # ====================================================
+
+        # The helper identifies:
+        #
+        # parent_id:
+        #     The original General Consult.
+        #
+        # previous_id:
+        #     The most recently created follow-up appointment
+        #     under that same General Consult.
+        #
+        # If the examination is a NEW General Consult,
+        # its chain starts independently.
+
+        parent_id, previous_id = resolve_follow_up_chain(
+            patient_id=patient_id,
+            examination_id=examination_id,
+        )
+
+        if not parent_id:
             return {
                 "success": False,
-                "message": "Could not generate a Follow-Up ID.",
+                "message": (
+                    "Could not determine the original "
+                    "General Consultation."
+                ),
             }
 
         # ====================================================
-        # BUILD PAYLOAD
+        # 4. GENERATE FOLLOW-UP CODE
+        # ====================================================
+
+        follow_up_code = generate_follow_up_code(
+            patient_id
+        )
+
+        if not follow_up_code:
+            return {
+                "success": False,
+                "message": (
+                    "Could not generate a Follow-Up ID."
+                ),
+            }
+
+        # ====================================================
+        # 5. BUILD FOLLOW-UP PAYLOAD
         # ====================================================
 
         follow_up_data = {
@@ -326,8 +507,13 @@ def create_follow_up(
 
             "follow_up_code": follow_up_code,
 
-            "source_examination_id": examination_id,
+            # ORIGINAL GENERAL CONSULTATION
+            "source_examination_id": parent_id,
 
+            # PREVIOUS APPOINTMENT IN THE SAME CHAIN
+            "previous_follow_up_id": previous_id,
+
+            # SET ONLY WHEN PATIENT RETURNS
             "follow_up_examination_id": None,
 
             "follow_up_date": serialized_date,
@@ -347,7 +533,7 @@ def create_follow_up(
         }
 
         # ====================================================
-        # JSON SAFETY
+        # 6. JSON SAFETY
         # ====================================================
 
         follow_up_data = validate_json_payload(
@@ -355,13 +541,11 @@ def create_follow_up(
         )
 
         # ====================================================
-        # FINAL DATE/TIME SAFETY CHECK
+        # 7. FINAL DATE/TIME VALIDATION
         # ====================================================
 
         if not isinstance(
-            follow_up_data.get(
-                "follow_up_date"
-            ),
+            follow_up_data.get("follow_up_date"),
             (str, type(None)),
         ):
             raise TypeError(
@@ -370,9 +554,7 @@ def create_follow_up(
             )
 
         if not isinstance(
-            follow_up_data.get(
-                "follow_up_time"
-            ),
+            follow_up_data.get("follow_up_time"),
             (str, type(None)),
         ):
             raise TypeError(
@@ -381,7 +563,7 @@ def create_follow_up(
             )
 
         # ====================================================
-        # INSERT
+        # 8. INSERT FOLLOW-UP
         # ====================================================
 
         response = (
@@ -392,7 +574,6 @@ def create_follow_up(
         )
 
         if not response.data:
-
             return {
                 "success": False,
                 "message": (
@@ -400,19 +581,39 @@ def create_follow_up(
                 ),
             }
 
+        created_follow_up = response.data[0]
+
+        # Attach new physician laboratory requests to this exact appointment.
+        # A failure here must not return a generic creation failure: the
+        # appointment already exists and retrying could duplicate it.
+        lab_link_warning = None
+        try:
+            from backend.backend_utils.lab_request_utils import attach_pending_labs
+            attach_pending_labs(examination_id, created_follow_up["follow_up_id"])
+        except Exception as link_error:
+            lab_link_warning = (
+                f"Follow-up created, but lab requests could not be linked: {link_error}"
+            )
+
+        # ====================================================
+        # 9. SUCCESS
+        # ====================================================
+
         return {
             "success": True,
             "message": (
                 "Follow-up scheduled successfully."
             ),
-            "data": response.data[0],
+            "data": created_follow_up,
+            "warning": lab_link_warning,
         }
 
     except Exception as exc:
-
         return {
             "success": False,
-            "message": str(exc),
+            "message": (
+                f"Failed to create follow-up: {exc}"
+            ),
         }
 
 
@@ -475,10 +676,9 @@ def link_follow_up_examination(
             admin_supabase
             .table("follow_ups")
             .update(follow_up_data)
-            .eq(
-                "follow_up_id",
-                follow_up_id,
-            )
+            .eq("follow_up_id", follow_up_id)
+            .is_("follow_up_examination_id", "null")
+            .in_("status", ["Scheduled", "Rescheduled"])
             .execute()
         )
 
@@ -635,6 +835,16 @@ def update_follow_up_status(
                 ),
             }
 
+        if status in ("Cancelled", "Missed", "Rescheduled"):
+            current = (admin_supabase.table("follow_ups")
+                       .select("status, follow_up_examination_id")
+                       .eq("follow_up_id", follow_up_id).limit(1).execute()).data or []
+            if not current:
+                return {"success": False, "message": "Follow-up not found."}
+            if (current[0].get("status") not in ("Scheduled", "Rescheduled")
+                    or current[0].get("follow_up_examination_id")):
+                return {"success": False, "message": "Cannot change an attended or closed follow-up."}
+
         follow_up_data = {
             "status": status,
             "updated_at": utc_now(),
@@ -698,6 +908,12 @@ def reschedule_follow_up(
     """
 
     try:
+
+        current = (admin_supabase.table("follow_ups")
+                   .select("status, follow_up_examination_id")
+                   .eq("follow_up_id", follow_up_id).limit(1).execute()).data or []
+        if not current or current[0].get("status") not in ("Scheduled", "Rescheduled") or current[0].get("follow_up_examination_id"):
+            return {"success": False, "message": "Cannot reschedule an attended or closed follow-up."}
 
         follow_up_data = {
             "follow_up_date": serialize_date(
@@ -922,6 +1138,9 @@ def get_follow_up(
                     date_of_birth,
                     sex,
                     contact_number,
+                    emergency_contact_name,
+                    emergency_contact_no,
+                    emergency_contact_relationship,
                     hospital_id
                 ),
 
@@ -1362,6 +1581,9 @@ def get_hospital_follow_ups(
                     date_of_birth,
                     sex,
                     contact_number,
+                    emergency_contact_name,
+                    emergency_contact_no,
+                    emergency_contact_relationship,
                     hospital_id
                 ),
 
@@ -1627,51 +1849,29 @@ def get_patients_with_upcoming_follow_ups(
         return []
 
 # ============================================================
-# FOLLOW-UP CODES (FU-YYYY-NNNNN)
+# ============================================================
+# FOLLOW-UP APPOINTMENT CODES (GLOBAL SEQUENCE + PATIENT CODE)
 # ============================================================
 
-def generate_follow_up_code():
+def generate_follow_up_code(patient_id=None):
+    """Reserve the next global appointment number for one patient.
+
+    Example: patient LSP2026-002, global sequence 5 -> FULSP2026-002005.
+
+    Unlike examinations.follow_up_sequence, this counter is global.
+    A patient ID is mandatory; old maintenance scripts must supply it.
+    Requires public.allocate_lungsight_followup_code(uuid) in Supabase.
     """
-    Generate the next human-readable follow-up code.
+    if not patient_id:
+        raise ValueError("Patient ID is required to generate a Follow-Up ID.")
 
-    Format: FU-YYYY-NNNNN  (e.g. FU-2026-00042)
-    Sequence resets on January 1st each year.
-    """
-
-    current_year = datetime.now().year
-    prefix = f"FU-{current_year}-"
-
-    try:
-        response = (
-            admin_supabase
-            .table("follow_ups")
-            .select("follow_up_code")
-            .like("follow_up_code", f"{prefix}%")
-            .order("follow_up_code", desc=True)
-            .limit(1)
-            .execute()
-        )
-
-        rows = response.data or []
-
-        if not rows:
-            return f"{prefix}00001"
-
-        last_code = rows[0].get("follow_up_code") or ""
-
-        if not last_code.startswith(prefix):
-            return f"{prefix}00001"
-
-        try:
-            number = int(last_code.split("-")[-1])
-        except (ValueError, TypeError):
-            number = 0
-
-        return f"{prefix}{number + 1:05d}"
-
-    except Exception as exc:
-        print(f"Failed to generate follow-up code: {exc}")
-        return None
+    response = admin_supabase.rpc(
+        "allocate_lungsight_followup_code", {"p_patient_id": str(patient_id)}
+    ).execute()
+    code = response.data
+    if not isinstance(code, str) or not code.startswith("FU"):
+        raise RuntimeError("Database did not return a valid Follow-Up ID.")
+    return code
 
 
 # ============================================================
@@ -1865,49 +2065,240 @@ def get_scheduled_follow_ups_for_date(target_date, hospital_id=None):
 
 
 # ============================================================
+# COMPLETE LINKED FOLLOW-UP AFTER A PHYSICIAN FINALIZES VISIT
+# ============================================================
+
+def finalize_follow_up_for_examination(examination_id):
+    """Finalize only the appointment explicitly linked to this examination.
+
+    Safe for ordinary examinations (returns skipped). Idempotent for already
+    completed follow-ups. A failed update is reported, not silently ignored.
+    No historical rows are changed by merely loading a page.
+    """
+    if not examination_id:
+        return {"success": False, "message": "Examination ID is required."}
+    try:
+        exam_response = (
+            admin_supabase.table("examinations")
+            .select("examination_id, patient_id, status")
+            .eq("examination_id", examination_id).limit(1).execute()
+        )
+        exams = exam_response.data or []
+        if not exams:
+            return {"success": False, "message": "Examination not found."}
+        exam = exams[0]
+        if exam.get("status") not in ("Completed", "Admitted", "Discharged"):
+            return {"success": False, "message": "Examination is not finalized."}
+        response = (
+            admin_supabase.table("follow_ups")
+            .select("follow_up_id, patient_id, status, follow_up_examination_id")
+            .eq("follow_up_examination_id", examination_id).execute()
+        )
+        matches = response.data or []
+        if not matches:
+            return {"success": True, "skipped": True,
+                    "message": "No linked follow-up appointment."}
+        if len(matches) != 1:
+            return {"success": False, "message": "Ambiguous follow-up links; manual review required."}
+        fu = matches[0]
+        if fu.get("patient_id") != exam.get("patient_id"):
+            return {"success": False, "message": "Follow-up patient mismatch."}
+        if fu.get("status") == "Completed":
+            return {"success": True, "skipped": True, "message": "Already completed."}
+        if fu.get("status") not in ("Scheduled", "Rescheduled"):
+            return {"success": False, "message": "Appointment status is not active."}
+        result = (
+            admin_supabase.table("follow_ups")
+            .update({"status": "Completed", "completed_at": utc_now(),
+                     "updated_at": utc_now()})
+            .eq("follow_up_id", fu["follow_up_id"])
+            .eq("follow_up_examination_id", examination_id)
+            .eq("status", fu["status"]).execute()
+        )
+        if not result.data:
+            return {"success": False, "message": "Appointment update did not match; refresh and retry."}
+        return {"success": True, "message": "Linked follow-up completed."}
+    except Exception as exc:
+        return {"success": False, "message": str(exc)}
+
+
+# ============================================================
 # MARK FOLLOW-UP ARRIVED (staff check-in)
 # ============================================================
 
-def mark_follow_up_arrived(follow_up_id, staff_user_id):
-    """
-    Called when staff marks a follow-up patient as arrived.
 
-    Creates the Follow-Up Examination and links it.
+def mark_follow_up_arrived(
+    follow_up_id,
+    staff_user_id,
+    consent_data=None,
+):
     """
+    Called when staff checks in a Follow-Up patient.
+
+    Workflow:
+        1. Validate Follow-Up appointment.
+        2. Validate consent information.
+        3. Create Follow-Up Examination.
+        4. Link examination to Follow-Up appointment.
+        5. Save examination-specific consent and signature.
+        6. Record staff check-in timestamp.
+
+    If a partial operation fails, return recovery information
+    without creating another examination automatically.
+    """
+
+    # ========================================================
+    # 1. BASIC VALIDATION
+    # ========================================================
 
     if not follow_up_id:
-        return {"success": False, "message": "Follow-up ID is required."}
+        return {
+            "success": False,
+            "message": "Follow-Up ID is required.",
+        }
+
+    if not staff_user_id:
+        return {
+            "success": False,
+            "message": "Staff user ID is required.",
+        }
+
+    if not consent_data:
+        return {
+            "success": False,
+            "message": "Treatment consent is required before check-in.",
+        }
+
+    if not consent_data.get("confirmed"):
+        return {
+            "success": False,
+            "message": "Consent confirmation is required.",
+        }
+
+    signed_by_name = (
+        consent_data.get("signed_by_name") or ""
+    ).strip()
+
+    signed_by_type = (consent_data.get("signed_by_type") or "").strip().lower()
+
+    signature_bytes = consent_data.get("signature_bytes")
+
+    guardian_name = (
+        consent_data.get("guardian_name") or ""
+    ).strip()
+
+    guardian_relation = (
+        consent_data.get("guardian_relation") or ""
+    ).strip()
+
+    if not signed_by_name:
+        return {
+            "success": False,
+            "message": "Consent signer name is required.",
+        }
+
+    if signed_by_type not in ("patient", "guardian"):
+        return {
+            "success": False,
+            "message": "Invalid consent signer type.",
+        }
+
+    signature_error = _validate_consent_signature(signature_bytes)
+    if signature_error:
+        return {"success": False, "message": signature_error}
+
+    if signed_by_type == "guardian":
+        if not guardian_name or not guardian_relation:
+            return {
+                "success": False,
+                "message": (
+                    "Guardian name and relationship are required."
+                ),
+            }
+
+        if guardian_name.casefold() != signed_by_name.casefold():
+            return {
+                "success": False,
+                "message": (
+                    "The guardian name must match the consent signer."
+                ),
+            }
+
+    # ========================================================
+    # 2. LOAD AND VALIDATE FOLLOW-UP
+    # ========================================================
+
+    exam_id = None
+    exam = None
+    examination_linked = False
+    consent_saved = False
 
     try:
         follow_up = get_follow_up(follow_up_id)
 
         if not follow_up:
-            return {"success": False, "message": "Follow-up not found."}
+            return {
+                "success": False,
+                "message": "Follow-Up appointment not found.",
+            }
 
         status = (follow_up.get("status") or "").strip()
 
         if status not in ("Scheduled", "Rescheduled"):
             return {
                 "success": False,
-                "message": f"Follow-up is not active (status: {status}).",
+                "message": (
+                    f"Follow-Up is not active (status: {status})."
+                ),
             }
 
         if follow_up.get("follow_up_examination_id"):
             return {
                 "success": False,
-                "message": "Patient already checked in for this follow-up.",
+                "recovery_required": True,
+                "examination_id": follow_up["follow_up_examination_id"],
+                "message": (
+                    "This Follow-Up already has a linked examination. "
+                    "Do not create another examination. "
+                    "Check whether consent or check-in recovery is needed."
+                ),
             }
 
         patient = follow_up.get("patients") or {}
+
         if isinstance(patient, list):
             patient = patient[0] if patient else {}
 
         patient_id = patient.get("patient_id")
 
         if not patient_id:
-            return {"success": False, "message": "Patient not found."}
+            patient_id = follow_up.get("patient_id")
 
-        next_sequence = get_next_follow_up_sequence(patient_id)
+        if not patient_id:
+            return {
+                "success": False,
+                "message": "Patient ID could not be determined.",
+            }
+
+        # ====================================================
+        # 3. DETERMINE FOLLOW-UP EXAMINATION SEQUENCE
+        # ====================================================
+
+        next_sequence = get_next_follow_up_sequence(
+            patient_id
+        )
+
+        if next_sequence is None:
+            return {
+                "success": False,
+                "message": (
+                    "Could not determine the next examination sequence."
+                ),
+            }
+
+        # ====================================================
+        # 4. CREATE FOLLOW-UP EXAMINATION
+        # ====================================================
 
         from backend.crud import create_examination
 
@@ -1922,25 +2313,326 @@ def mark_follow_up_arrived(follow_up_id, staff_user_id):
         if not exam_result:
             return {
                 "success": False,
-                "message": "Failed to create follow-up examination.",
+                "message": "Failed to create Follow-Up Examination.",
             }
 
         exam = exam_result[0]
         exam_id = exam.get("examination_id")
 
-        link = link_follow_up_examination(follow_up_id, exam_id)
-        if not link.get("success"):
+        if not exam_id:
             return {
                 "success": False,
-                "message": link.get("message", "Failed to link examination."),
+                "recovery_required": True,
+                "message": (
+                    "Examination creation returned no ID. "
+                    "An administrator must verify the database "
+                    "before another check-in attempt."
+                ),
+            }
+
+        # ====================================================
+        # 5. LINK EXAMINATION TO FOLLOW-UP
+        # ====================================================
+
+        link_result = link_follow_up_examination(
+            follow_up_id,
+            exam_id,
+        )
+
+        if not link_result.get("success"):
+            return {
+                "success": False,
+                "recovery_required": True,
+                "examination_id": exam_id,
+                "message": (
+                    "The examination was created but could not "
+                    "be linked to the Follow-Up appointment. "
+                    "Do not retry check-in until the record "
+                    "has been reconciled. "
+                    + link_result.get("message", "")
+                ),
+            }
+
+        examination_linked = True
+
+        # ====================================================
+        # 6. SAVE CONSENT AND SIGNATURE
+        # ====================================================
+
+        consent_result = save_follow_up_consent(
+            examination_id=exam_id,
+            staff_user_id=staff_user_id,
+            signed_by_name=signed_by_name,
+            signed_by_type=signed_by_type,
+            signature_bytes=signature_bytes,
+            guardian_name=(
+                guardian_name
+                if signed_by_type == "guardian"
+                else None
+            ),
+            guardian_relation=(
+                guardian_relation
+                if signed_by_type == "guardian"
+                else None
+            ),
+        )
+
+        if not consent_result.get("success"):
+            return {
+                "success": False,
+                "recovery_required": True,
+                "examination_id": exam_id,
+                "message": (
+                    "Follow-Up Examination created and linked, "
+                    "but consent could not be saved. "
+                    "Use 'Record Missing Consent' for the "
+                    "existing examination. Do not check in again. "
+                    + consent_result.get(
+                        "message",
+                        "Unknown consent error.",
+                    )
+                ),
+            }
+
+        consent_saved = True
+
+        # ====================================================
+        # 7. RECORD ACTUAL CHECK-IN
+        # ====================================================
+
+        checkin_result = (
+            admin_supabase
+            .table("follow_ups")
+            .update({
+                "checked_in_at": utc_now(),
+                "checked_in_by": staff_user_id,
+                "updated_at": utc_now(),
+            })
+            .eq("follow_up_id", follow_up_id)
+            .eq("follow_up_examination_id", exam_id)
+            .is_("checked_in_at", "null")
+            .execute()
+        )
+
+        if not checkin_result.data:
+            return {
+                "success": False,
+                "recovery_required": True,
+                "examination_id": exam_id,
+                "consent_saved": True,
+                "message": (
+                    "Examination and consent were saved, "
+                    "but the check-in timestamp could not "
+                    "be recorded. Contact an administrator "
+                    "to reconcile the existing record."
+                ),
+            }
+
+        # ====================================================
+        # 8. SUCCESS
+        # ====================================================
+
+        return {
+            "success": True,
+            "message": (
+                "Patient checked in successfully. "
+                "Follow-Up Examination, treatment consent, "
+                "and signature have been recorded."
+            ),
+            "examination": exam,
+            "follow_up": follow_up,
+            "examination_id": exam_id,
+            "consent_saved": True,
+            "checked_in": True,
+        }
+
+    except Exception as exc:
+        return {
+            "success": False,
+            "recovery_required": bool(exam_id),
+            "examination_id": exam_id,
+            "examination_linked": examination_linked,
+            "consent_saved": consent_saved,
+            "message": (
+                f"Follow-Up check-in failed: {exc}. "
+                "If an examination was created, verify its "
+                "state before attempting another check-in."
+            ),
+        }
+
+
+def _validate_consent_signature(signature_bytes):
+    """Validate that the signature is a reasonably sized, nonblank PNG."""
+    if not isinstance(signature_bytes, bytes) or not signature_bytes:
+        return "A signature image is required."
+    if len(signature_bytes) > 2 * 1024 * 1024:
+        return "Signature image exceeds the 2 MB limit."
+    try:
+        with Image.open(io.BytesIO(signature_bytes)) as image:
+            if image.format != "PNG":
+                return "Signature must be a PNG image."
+            if image.width < 20 or image.height < 20 or image.width * image.height > 2_000_000:
+                return "Signature image dimensions are invalid."
+            rgb = image.convert("RGB")
+            extrema = rgb.getextrema()
+            if all(lo >= 230 for lo, hi in extrema):
+                return "Please draw a signature before submitting."
+    except (UnidentifiedImageError, OSError, ValueError):
+        return "Signature image is invalid or corrupted."
+    return None
+
+
+def save_follow_up_consent(
+    examination_id,
+    staff_user_id,
+    signed_by_name,
+    signed_by_type,
+    signature_bytes,
+    guardian_name=None,
+    guardian_relation=None,
+):
+    """
+    Save a new, examination-specific treatment consent.
+
+    Can be used for:
+    - Newly checked-in Follow-Up Examinations
+    - Existing examinations missing consent
+
+    Does not create or modify an examination.
+    """
+    from backend.crud import upload_consent_signature
+
+    signed_by_type = (signed_by_type or "").strip().lower()
+
+    if not examination_id or not staff_user_id:
+        return {"success": False, "message": "Missing examination or staff ID."}
+
+    if not signed_by_name or not signed_by_name.strip():
+        return {"success": False, "message": "Signer name is required."}
+
+    signed_by_type = (signed_by_type or "").strip().lower()
+
+    if signed_by_type not in ("patient", "guardian"):
+        return {
+            "success": False,
+            "message": "Invalid signer type.",
+        }
+    
+    if signed_by_type == "guardian":
+        if not guardian_name or not guardian_name.strip() or not guardian_relation or not guardian_relation.strip():
+            return {"success": False, "message": "Guardian details are required."}
+        if guardian_name.strip().casefold() != signed_by_name.strip().casefold():
+            return {"success": False, "message": "Guardian name must match signer name."}
+
+    signature_error = _validate_consent_signature(signature_bytes)
+    if signature_error:
+        return {"success": False, "message": signature_error}
+
+    try:
+        # Confirm the examination belongs to a follow-up.
+        follow_up_result = (
+            admin_supabase.table("follow_ups")
+            .select("follow_up_id, patient_id")
+            .eq("follow_up_examination_id", examination_id)
+            .limit(1)
+            .execute()
+        )
+
+        if not follow_up_result.data:
+            return {
+                "success": False,
+                "message": "No linked Follow-Up Examination found.",
+            }
+
+        follow_up = follow_up_result.data[0]
+
+        exam_result = (
+            admin_supabase.table("examinations")
+            .select("examination_id, patient_id, examination_type, status")
+            .eq("examination_id", examination_id)
+            .single()
+            .execute()
+        )
+
+        exam = exam_result.data
+
+        if (
+            not exam
+            or exam["patient_id"] != follow_up["patient_id"]
+            or exam["examination_type"] != "Follow-Up Examination"
+        ):
+            return {"success": False, "message": "Examination validation failed."}
+
+        if exam["status"] in ("Completed", "Admitted", "Discharged", "Cancelled"):
+            return {
+                "success": False,
+                "message": "Historical or finalized examination. Use an authorized records-correction workflow.",
+            }
+
+        existing = (
+            admin_supabase.table("examination_consents")
+            .select("consent_id, given, signature_path")
+            .eq("examination_id", examination_id)
+            .execute()
+        ).data or []
+
+        # Never overwrite existing signed consent.
+        if existing:
+            return {
+                "success": False,
+                "message": "A consent record already exists. Review it before making changes.",
+            }
+
+        signature_path = upload_consent_signature(
+            examination_id,
+            signature_bytes,
+        )
+
+        if not signature_path:
+            return {
+                "success": False,
+                "message": "Signature upload failed. Consent was not recorded.",
+            }
+
+        consent_data = {
+            "examination_id": examination_id,
+            "consent_type": "Treatment",
+            "given": True,
+            "signed_by_name": signed_by_name.strip(),
+            "signed_by_type": signed_by_type,
+            "guardian_name": (
+                guardian_name.strip()
+                if signed_by_type == "guardian"
+                else None
+            ),
+            "guardian_relation": (
+                guardian_relation.strip()
+                if signed_by_type == "guardian"
+                else None
+            ),
+            "signed_at": utc_now(),
+            "witnessed_by": staff_user_id,
+            "signature_path": signature_path,
+        }
+
+        result = (
+            admin_supabase.table("examination_consents")
+            .insert(consent_data)
+            .execute()
+        )
+
+        if not result.data:
+            return {
+                "success": False,
+                "message": "Consent insert failed. Check for an orphaned signature upload.",
             }
 
         return {
             "success": True,
-            "message": "Patient checked in. Follow-up examination created.",
-            "examination": exam,
-            "follow_up": follow_up,
+            "message": "Consent and signature saved.",
+            "consent": result.data[0],
         }
 
     except Exception as exc:
         return {"success": False, "message": str(exc)}
+

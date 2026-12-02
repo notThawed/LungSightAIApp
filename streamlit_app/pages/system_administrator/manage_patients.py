@@ -1,3 +1,4 @@
+# LUNGSIGHT_PSGC_NO_MANUAL_GEO_V2
 from datetime import date
 
 import streamlit as st
@@ -33,6 +34,8 @@ from streamlit_app.components.ui import (
 )
 
 from shared.assets import load_css
+
+from backend.geospatial_backend.psgc_locations import (choose_psgc_location, patient_location_payload)
 
 from backend.backend_utils.subscription_usage import (
     can_register_patient,
@@ -146,7 +149,7 @@ def patient_sex_cell(column, sex):
         return
 
     sex_lower = str(sex).strip().lower()
-    tone = "blue" if sex_lower == "male" else ("teal" if sex_lower == "female" else "grey")
+    tone = "blue" if sex_lower == "male" else ("pink" if sex_lower == "female" else "grey")
     html = f"<div class='sa-sex-cell'>{pill(sex, tone)}</div>"
     column.markdown(html, unsafe_allow_html=True)
 
@@ -395,7 +398,7 @@ def show_view_patient(patient):
         sex = patient.get("sex") or "—"
         status = (patient.get("status") or "Active").strip()
         status_tone = "green" if status.lower() == "active" else "grey"
-        sex_tone = "blue" if sex.lower() == "male" else ("teal" if sex.lower() == "female" else "grey")
+        sex_tone = "blue" if sex.lower() == "male" else ("pink" if sex.lower() == "female" else "grey")
 
         hospital = patient.get("hospitals") or {}
         if isinstance(hospital, list):
@@ -449,6 +452,10 @@ def show_view_patient(patient):
                 f"</div>"
                 f"<div class='sa-view-row'><span class='sa-view-label'>Contact number</span><span class='sa-view-value'>{safe(patient.get('contact_number'))}</span></div>"
                 f"<div class='sa-view-row'><span class='sa-view-label'>Address</span><span class='sa-view-value'>{safe(patient.get('address'))}</span></div>"
+                f"<div class='sa-view-row'><span class='sa-view-label'>Province</span><span class='sa-view-value'>{safe(patient.get('province'))}</span></div>"
+                f"<div class='sa-view-row'><span class='sa-view-label'>City / Municipality</span><span class='sa-view-value'>{safe(patient.get('city'))}</span></div>"
+                f"<div class='sa-view-row'><span class='sa-view-label'>Purok / Sitio</span><span class='sa-view-value'>{safe(patient.get('purok'))}</span></div>"
+                f"<div class='sa-view-row'><span class='sa-view-label'>Street</span><span class='sa-view-value'>{safe(patient.get('street'))}</span></div>"
                 f"</div>"
                 f"<div class='sa-view-card'>"
                 f"<div class='sa-view-card-header'>"
@@ -553,7 +560,7 @@ def render_patient_form(patient=None):
 
     errors = st.container()
 
-    with st.form(f"patient_form_{form_prefix}", clear_on_submit=False):
+    with st.container():
         # 1. Personal Information Section
         st.markdown(
             "<div class='sa-form-section-title'>"
@@ -691,7 +698,7 @@ def render_patient_form(patient=None):
             key=f"{form_prefix}religion",
         )
 
-        # 4. Contact & Address
+        # 4. Contact & Residence
         st.markdown(
             "<div class='sa-form-section-title'>"
             "<span class='material-symbols-rounded'>call</span> Contact & Residence"
@@ -699,21 +706,38 @@ def render_patient_form(patient=None):
             unsafe_allow_html=True,
         )
 
-        contact_col, address_col = st.columns([1.2, 2])
-
-        contact_number = contact_col.text_input(
+        contact_number = st.text_input(
             "Contact number",
             value=patient.get("contact_number") or "",
             placeholder="09XX XXX XXXX",
             key=f"{form_prefix}contact",
         )
 
-        address = address_col.text_input(
-            "Residential address",
-            value=patient.get("address") or "",
-            placeholder="Street, Barangay, City, Province",
-            key=f"{form_prefix}address",
+        # Automatic Philippine geographic hierarchy; no geo_* lookup tables.
+        selected_patient_location = choose_psgc_location(
+            f"{form_prefix}patient_geo_", existing=patient
         )
+        if selected_patient_location:
+            location = patient_location_payload(selected_patient_location, patient)
+        else:
+            # Preserve existing legacy addresses when editing unrelated fields.
+            location = {
+                "region": patient.get("region"),
+                "province": patient.get("province"),
+                "city": patient.get("city"),
+                "barangay": patient.get("barangay"),
+                "psgc_region_code": patient.get("psgc_region_code"),
+                "psgc_province_code": patient.get("psgc_province_code"),
+                "psgc_city_code": patient.get("psgc_city_code"),
+                "psgc_barangay_code": patient.get("psgc_barangay_code"),
+                "purok": patient.get("purok"),
+                "street": patient.get("street"),
+                "address_details": patient.get("address_details"),
+                "latitude": patient.get("latitude"),
+                "longitude": patient.get("longitude"),
+                "location_precision": patient.get("location_precision"),
+                "address": patient.get("address"),
+            }
 
         # 5. Emergency Contact
         st.markdown(
@@ -788,13 +812,13 @@ def render_patient_form(patient=None):
         st.write("")
         cancel_col, save_col = st.columns(2)
 
-        cancel = cancel_col.form_submit_button(
+        cancel = cancel_col.button(
             "Cancel",
             icon=":material/close:",
             width="stretch",
         )
 
-        submitted = save_col.form_submit_button(
+        submitted = save_col.button(
             "Save changes" if is_edit else "Register patient",
             icon=":material/check_circle:",
             type="primary",
@@ -808,6 +832,15 @@ def render_patient_form(patient=None):
         return
 
     if birthdate is None:
+        return
+
+    if selected_patient_location is None and (
+        not is_edit
+        or not str(patient.get("psgc_barangay_code") or "").strip()
+        or st.session_state.get(f"{form_prefix}patient_geo_region")
+    ):
+        errors.error("Select Region, Province, City, and Barangay. "
+                     "Legacy records without PSGC codes must be mapped before saving.")
         return
 
     if (
@@ -846,7 +879,7 @@ def render_patient_form(patient=None):
         "nationality": nationality.strip() or None,
         "religion": religion.strip() or None,
         "contact_number": contact_number.strip() or None,
-        "address": address.strip() or None,
+        **location,
         "emergency_contact_name": emergency_name.strip() or None,
         "emergency_contact_no": emergency_number.strip() or None,
         "emergency_contact_relationship": (
