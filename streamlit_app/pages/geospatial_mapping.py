@@ -150,7 +150,6 @@ def make_map(rows, mode, selected, hospital):
                sum(x[1] for x in coords)/len(coords)] if coords else
               [10.3157, 123.8854])
     m = folium.Map(location=center, zoom_start=11, tiles='OpenStreetMap', control_scale=True)
-    # The Folium map runs in an iframe: inject the SAME geospatial CSS there.
     m.get_root().header.add_child(folium.Element('<style>' + _GEO_CSS_TEXT + '</style>'))
     max_rate = max((r['Incidence / 100k'] or 0 for r in rows), default=0)
     for row in rows:
@@ -346,30 +345,36 @@ def show():
         # FILTER SWITCH: comment out the next line to hide the entire toolbar.
         show_geo_filters = False
         show_geo_filters = True
+        for row in rows:
+            if not row.get('City'):
+                location = catalog.get(str(row.get('Barangay ID')), {})
+                row['City'] = location.get('city') or 'Unknown'
         visible_rows = list(rows)
         if show_geo_filters:
             with st.container(key='geo_summary_filters'):
-                search_col, sort_col = st.columns([2, 1])
-                search_text = search_col.text_input('Search barangay', key='geo_summary_search').strip().casefold()
-                sort_choice = sort_col.selectbox('Sort by', ['Default order', 'Barangay A–Z', 'Barangay Z–A', 'Numbers ascending', 'Numbers descending'], key='geo_summary_sort_simple')
-            visible_rows = [r for r in rows if search_text in str(r['Barangay']).casefold()]
-            if sort_choice in ('Barangay A–Z', 'Barangay Z–A'):
-                visible_rows.sort(key=lambda r: str(r['Barangay']).casefold(), reverse=sort_choice == 'Barangay Z–A')
-            elif sort_choice in ('Numbers ascending', 'Numbers descending'):
-                # Numeric order uses incidence; other columns have clickable headers.
-                metric = 'Incidence / 100k'
-                visible_rows.sort(key=lambda r: (pd.isna(r[metric]), 0 if pd.isna(r[metric]) else float(r[metric]) * (1 if sort_choice == 'Numbers ascending' else -1)))
+                city_col, sort_col = st.columns([2, 1])
+                cities = sorted({str(r.get('City') or 'Unknown') for r in rows}, key=str.casefold)
+                selected_city = city_col.selectbox('Filter by city', ['All cities'] + cities, key='geo_summary_city_filter')
+                sort_choice = sort_col.selectbox('Sort by', ['Default order', 'Population descending'], key='geo_summary_sort_simple')
+            if selected_city != 'All cities':
+                visible_rows = [r for r in rows if (r.get('City') or 'Unknown') == selected_city]
+            if sort_choice == 'Population descending':
+                metric = 'Population (2024)'
+                visible_rows.sort(
+                    key=lambda r: (pd.isna(r[metric]), 0 if pd.isna(r[metric]) else float(r[metric])),
+                    reverse=True,
+                )
         with st.container(key='geo_summary_table'):
             html(f'<div class="geo-summary-count">Showing {len(visible_rows)} of {len(rows)} barangays</div>')
             if visible_rows:
                 st.dataframe(
                     pd.DataFrame(visible_rows)[[
-                        'Barangay', 'Recorded cases', 'Population (2024)',
+                        'Barangay', 'City', 'Recorded cases', 'Population (2024)',
                         'Incidence / 100k', 'Relative rate ratio', 'Incidence level',
                     ]], hide_index=True, use_container_width=True, height=270,
                 )
             else:
-                st.info('No barangays match the current search or case filter.')
+                st.info('No barangays match the selected city and case filter.')
 
         names = [r['Barangay'] for r in visible_rows]
         default_idx = names.index(selected) if selected in names else 0
@@ -394,16 +399,53 @@ def show():
                     st.rerun()
         section('Monthly Trend')
         trend = []
+        city_totals = {}
+        city_ratios = {}
         try:
             for offset in range(-5,1):
                 yy,mm = month_shift(year,month,offset)
                 month_data = monthly_counts(hid,yy,mm,age,sex)
-                trend.append({'Month':f'{date(yy,mm,1):%b %Y}',
-                              'Cases':sum(month_data.get(key,0) for key in chosen)})
+                month_rows, month_meta = summary_rows_real(catalog, chosen, month_data, {})
+                city_cases = {}
+                city_populations = {}
+                for row in month_rows:
+                    place = catalog.get(str(row.get('Barangay ID')), {})
+                    city = str(place.get('city') or 'Unknown')
+                    province = str(place.get('province') or '').strip()
+                    city_label = f'{city}, {province}' if province else city
+                    city_cases[city_label] = city_cases.get(city_label, 0) + int(row['Recorded cases'] or 0)
+                    population = row.get('Population (2024)')
+                    if population is not None and not pd.isna(population):
+                        city_populations[city_label] = city_populations.get(city_label, 0) + int(population)
+                reference_rate = month_meta.get('reference_incidence')
+                month_label = f'{date(yy,mm,1):%b %Y}'
+                point = {'Month': month_label}
+                for city_label in sorted(set(city_cases) | set(city_populations), key=str.casefold):
+                    population = city_populations.get(city_label, 0)
+                    ratio = (
+                        city_cases.get(city_label, 0) / population * 100_000 / reference_rate
+                        if population and reference_rate else None
+                    )
+                    point[city_label] = round(ratio, 3) if ratio is not None else None
+                trend.append(point)
+                if offset == 0:
+                    city_totals = city_cases
+                    city_ratios = {key: value for key, value in point.items() if key != 'Month'}
         except Exception as exc:
             st.error(f'Could not load monthly trend: {exc}')
             return
-        st.line_chart(pd.DataFrame(trend).set_index('Month'),height=190,color=GEO_STYLE['trend_line'])
+        trend_frame = pd.DataFrame(trend).set_index('Month')
+        st.caption('City relative rate ratio by month. A value of 1.0 matches the population-weighted study-area rate.')
+        if not trend_frame.empty and len(trend_frame.columns):
+            st.bar_chart(trend_frame, height=260)
+        else:
+            st.info('No city population data is available for the monthly trend.')
+        city_summary = pd.DataFrame([
+            {'City': city, 'Total cases': cases, 'Relative rate ratio': city_ratios.get(city)}
+            for city, cases in sorted(city_totals.items(), key=lambda item: item[0].casefold())
+        ])
+        if not city_summary.empty:
+            st.dataframe(city_summary, hide_index=True, use_container_width=True)
     # Include zero-case barangays: map point availability is independent of incidence.
     missing = sum(1 for r in rows if (r.get('Latitude (approx.)') is None or r.get('Longitude (approx.)') is None))
     if missing:

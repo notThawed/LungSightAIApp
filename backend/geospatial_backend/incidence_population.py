@@ -155,6 +155,7 @@ def build_incidence_rows(catalog: dict, chosen: list[str],
         barangay_name = f"{item.get('barangay','')} — {item.get('city','')}, {item.get('province','')}"
         rows.append({
             "Barangay": barangay_name,
+            "City": item.get("city") or "Unknown",
             "Recorded cases": cases,
             "Population (2024)": pop,
             "Incidence / 100k": round(incidence, 2) if incidence is not None else None,
