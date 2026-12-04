@@ -1,4 +1,4 @@
-from datetime import date, datetime, time, timezone
+from datetime import date, datetime, time, timedelta, timezone
 import json
 import io
 from PIL import Image, UnidentifiedImageError
@@ -89,6 +89,12 @@ def utc_now():
     return datetime.now(
         timezone.utc
     ).isoformat()
+
+
+def manila_today():
+    """Today's date in the Philippines (UTC+8, no daylight saving)."""
+
+    return datetime.now(timezone(timedelta(hours=8))).date()
 
 
 # ============================================================
@@ -2243,6 +2249,31 @@ def mark_follow_up_arrived(
             }
 
         status = (follow_up.get("status") or "").strip()
+
+        # A patient who comes later the same day may have been marked Missed
+        # automatically (2 hours after the appointment time). Put the
+        # appointment back to its earlier status so the check-in can go ahead.
+        if (
+            status == "Missed"
+            and str(follow_up.get("follow_up_date") or "")[:10] == manila_today().isoformat()
+            and not follow_up.get("follow_up_examination_id")
+            and not follow_up.get("checked_in_at")
+        ):
+            restored = follow_up.get("missed_from_status") or "Scheduled"
+            reopened = (
+                admin_supabase
+                .table("follow_ups")
+                .update({"status": restored, "updated_at": utc_now()})
+                .eq("follow_up_id", follow_up_id)
+                .eq("status", "Missed")
+                .execute()
+            )
+            if not reopened.data:
+                return {
+                    "success": False,
+                    "message": "Follow-Up changed while checking in. Refresh and try again.",
+                }
+            status = restored
 
         if status not in ("Scheduled", "Rescheduled"):
             return {
