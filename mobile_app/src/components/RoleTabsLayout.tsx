@@ -2,7 +2,12 @@
 import { Tabs } from "expo-router";
 import Ionicons from "@expo/vector-icons/Ionicons";
 
-export default function RoleTabsLayout() {
+import { useLateCount, useLateCountRefresh } from "../lib/lateBadge";
+
+export default function RoleTabsLayout({ lateBadge = false }: { lateBadge?: boolean }) {
+  useLateCountRefresh(lateBadge);
+  const late = useLateCount();
+
   return (
     <Tabs
       screenOptions={{
@@ -25,6 +30,8 @@ export default function RoleTabsLayout() {
         name="schedule"
         options={{
           title: "Schedule",
+          tabBarBadge: lateBadge && late > 0 ? late : undefined,
+          tabBarBadgeStyle: { backgroundColor: "#f59e0b", color: "#ffffff" },
           tabBarIcon: ({ color, size }) => (
             <Ionicons name="calendar-outline" size={size} color={String(color)} />
           ),

@@ -46,7 +46,10 @@ export type FlowArrival = {
   time: string | null;
   code: string | null;
   status: string;
+  /** Checked in on the web (consent + examination created). */
   arrived: boolean;
+  /** Marked "Arrived" at the front desk on mobile, not yet checked in. */
+  atDesk?: boolean;
 };
 
 export type LaneView = {
@@ -170,7 +173,10 @@ export function isActiveAppointment(status: string | null | undefined): boolean 
 
 /** Calendar status: an active appointment whose patient has checked in shows as "Arrived". */
 export function appointmentDisplayStatus(status: string, arrived: boolean): string {
-  return arrived && isActiveAppointment(status) ? "Arrived" : status;
+  if (arrived && isActiveAppointment(status)) return "Arrived";
+  // The stored status Missed is shown as "No show" (the 2 hours after the
+  // appointment time are the "Missed" window on the front desk).
+  return status === "Missed" ? "No show" : status;
 }
 
 function byWaitingLongest(a: FlowExam, b: FlowExam): number {
