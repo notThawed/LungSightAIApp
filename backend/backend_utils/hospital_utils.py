@@ -129,6 +129,7 @@ def get_user_profile_by_id(user_id):
                 user_sex,
                 user_contact_number,
                 user_address,
+                user_prc_number,
                 role_id,
                 hospital_id,
                 profile_picture_url,

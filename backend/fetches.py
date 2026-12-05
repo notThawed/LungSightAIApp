@@ -165,6 +165,7 @@ def _fetch_profiles():
             user_sex,
             user_contact_number,
             user_address,
+            user_prc_number,
             user_region,
             user_province,
             user_city,
@@ -1348,6 +1349,7 @@ def get_pending_xray_examinations(
             created_at,
             chief_complaint,
             physical_examination,
+            medication_prescription,
 
             patients!inner (
                 patient_id,
@@ -1833,6 +1835,7 @@ def get_xray_ready_examinations(
             created_at,
             chief_complaint,
             physical_examination,
+            medication_prescription,
 
             patients!inner (
                 patient_id,
@@ -1844,6 +1847,7 @@ def get_xray_ready_examinations(
                 date_of_birth,
                 sex,
                 contact_number,
+                address,
                 hospital_id,
                 ai_consent_granted,
 

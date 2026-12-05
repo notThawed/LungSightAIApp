@@ -105,6 +105,7 @@ def update_personal_information(
     sex=None,
     contact_number=None,
     address=None,
+    prc_number=None,
 ):
     """Update the editable personal fields on user_profiles."""
 
@@ -118,7 +119,7 @@ def update_personal_information(
         return {"success": False, "message": "Last name is required."}
 
     try:
-        admin_supabase.table("user_profiles").update({
+        updates = {
             "user_fname": first_name.strip(),
             "user_mname": (middle_name or "").strip(),
             "user_lname": last_name.strip(),
@@ -126,7 +127,11 @@ def update_personal_information(
             "user_sex": sex,
             "user_contact_number": (contact_number or "").strip(),
             "user_address": (address or "").strip(),
-        }).eq("user_id", user_id).execute()
+        }
+        if prc_number is not None:
+            updates["user_prc_number"] = (prc_number or "").strip() or None
+
+        admin_supabase.table("user_profiles").update(updates).eq("user_id", user_id).execute()
 
         return {"success": True, "message": "Personal information updated successfully."}
 

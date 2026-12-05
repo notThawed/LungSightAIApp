@@ -162,6 +162,20 @@ div[data-testid="stMainBlockContainer"],
     font-weight: 600;
 }
 
+/* Medication prescription editor under Plans / Orders */
+[class*="st-key-rx_prescription_editor_"] {
+    padding: 15px 16px 10px;
+    border: 1px solid var(--rx-border-light);
+    border-radius: var(--rx-radius-md);
+    background: linear-gradient(180deg, #FFFFFF 0%, #F8FAFC 100%);
+    box-shadow: var(--rx-shadow-xs);
+}
+.rx-prescription-heading { display:flex; align-items:center; gap:10px; margin-bottom:8px; color:var(--rx-teal); }
+.rx-prescription-heading > span { display:flex; align-items:center; justify-content:center; width:34px; height:34px; border-radius:10px; background:var(--rx-teal-soft); font-size:20px; }
+.rx-prescription-heading div { display:flex; flex-direction:column; gap:2px; }
+.rx-prescription-heading b { color:var(--rx-ink); font-size:13px; }
+.rx-prescription-heading small { color:var(--rx-muted); font-size:10px; }
+
 /* ----------------------------------------------------------
    DARK RADIOGRAPHIC VIEWPORT (rx_xray_frame)
    High-contrast framing for raw X-Rays and Grad-CAM heatmaps

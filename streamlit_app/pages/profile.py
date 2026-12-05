@@ -582,6 +582,11 @@ def full_name_of(person):
 
 
 
+def has_prc_eligible_role(user):
+    role = str(user.get("role") or user.get("role_name") or "").strip().lower()
+    return role in {"doctor", "physician", "radiologist"}
+
+
 def get_initials(name):
 
 
@@ -3774,6 +3779,15 @@ def render_personal_information_section(
 
 
 
+            prc_number = None
+            if has_prc_eligible_role(user):
+                prc_number = st.text_input(
+                    "PRC License Number",
+                    value=(user.get("user_prc_number") or user.get("prc_number") or ""),
+                    max_chars=32,
+                    help="Enter your Professional Regulation Commission (PRC) license number.",
+                )
+
             submitted = (
 
 
@@ -3863,6 +3877,8 @@ def render_personal_information_section(
 
 
                 address=address,
+
+                prc_number=prc_number,
 
 
 

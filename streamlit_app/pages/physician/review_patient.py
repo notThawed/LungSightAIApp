@@ -12,6 +12,8 @@ Session keys:
 """
 
 import streamlit as st
+import streamlit.components.v1 as components
+from html import escape as html_escape
 
 from streamlit_app.components.lab_requests_ui import lab_request_selector
 from backend.backend_utils.lab_request_utils import save_requested_labs
@@ -23,6 +25,7 @@ from backend.supabase_client import admin_supabase
 from backend import audit
 
 from backend.fetches import (
+    get_all_hospitals,
     get_xray_ready_examinations,
     get_xray_request_by_examination,
     get_xray_images_by_request,
@@ -441,6 +444,7 @@ def back_to_list():
 
 
 def clear_review_state():
+    exam_id = (st.session_state.get("review_examination") or {}).get("examination_id")
     for key in (
         "review_examination",
         "review_patient",
@@ -454,6 +458,53 @@ def clear_review_state():
         "review_training_notes",
     ):
         st.session_state.pop(key, None)
+    if exam_id:
+        prefix = f"review_rx_{exam_id}_"
+        for key in list(st.session_state):
+            if str(key).startswith(prefix):
+                st.session_state.pop(key, None)
+
+
+def render_prescription_editor(examination, prefix, patient=None, historical=False):
+    """Collect a physician-authored prescription as free text."""
+    if historical:
+        return ""
+
+    exam_id = examination.get("examination_id")
+    st.markdown(
+        "<div class='rx-prescription-heading'><span class='material-symbols-rounded'>prescriptions</span>"
+        "<div><b>Medication Prescription</b><small>Free-text prescription linked to this examination</small></div></div>",
+        unsafe_allow_html=True,
+    )
+    diagnosis = st.session_state.get(f"{prefix}_diagnosis") or examination.get("diagnosis") or "Not entered"
+    st.caption(f"Diagnosis / indication: {diagnosis}")
+    prescription_text = st.text_area(
+        "Prescription text",
+        value=examination.get("medication_prescription") or "",
+        height=180,
+        key=f"{prefix}_medication_prescription",
+        placeholder="Enter the complete prescription text here.",
+        label_visibility="collapsed",
+    )
+    if st.button(
+        "Print Prescription",
+        key=f"review_{exam_id}_print_prescription_draft",
+        icon=":material/print:",
+        disabled=not prescription_text.strip(),
+        width="stretch",
+    ):
+        if patient:
+            components.html(
+                build_prescription_document(
+                    patient,
+                    {**examination, "diagnosis": diagnosis},
+                    prescription_text,
+                    auto_print=True,
+                ),
+                height=0,
+                width=0,
+            )
+    return prescription_text
 
 
 # ============================================================
@@ -979,6 +1030,40 @@ def render_patient_history_buttons(patient, key_prefix):
         st.rerun()
 
 
+def render_physician_interpretation_fields(examination, historical=False):
+    """Render the physician's X-ray interpretation in the left workspace column."""
+    exam_id = examination.get("examination_id")
+    prefix = f"pq_exam_{exam_id}" if historical else f"review_{exam_id}"
+    section_title("Physician X-Ray Interpretation")
+    findings = st.text_area(
+        "Previous X-Ray Findings (optional)" if historical else "X-Ray Findings *",
+        value="",
+        height=110,
+        key=f"{prefix}_findings",
+        help="Describe relevant findings on the chest X-ray.",
+    )
+    impression = st.text_area(
+        "Previous X-Ray Impression (optional)" if historical else "Impression",
+        value="",
+        height=100,
+        key=f"{prefix}_impression",
+        help="Provide your clinical interpretation.",
+    )
+    return findings, impression
+
+
+def render_plans_orders_field(examination, historical=False):
+    """Render Plans / Orders in the available left workspace column."""
+    exam_id = examination.get("examination_id")
+    prefix = f"pq_exam_{exam_id}" if historical else f"review_{exam_id}"
+    return st.text_area(
+        "Plans / Orders",
+        value=examination.get("plans_orders") or "",
+        height=170,
+        key=f"{prefix}_plans",
+    )
+
+
 # ============================================================
 # REPORT — AI RESULT CARD
 # ============================================================
@@ -1186,12 +1271,14 @@ def render_confirmed_diagnosis(ai, historical=False, exam_id=None,
 # ============================================================
 
 def render_physician_form(examination, ai, historical=False, has_image=True,
-                          previous_diagnosis=None, previous_diagnosis_date=None, show_history=True):
+                          previous_diagnosis=None, previous_diagnosis_date=None,
+                          show_history=True, patient=None, interpretation=None,
+                          plans_value=None):
     exam_id = examination.get("examination_id")
     prefix = f"pq_exam_{exam_id}" if historical else f"review_{exam_id}"
 
-    findings = impression = ""
-    if has_image:
+    findings, impression = interpretation or ("", "")
+    if has_image and interpretation is None:
         section_title("Physician X-Ray Interpretation")
 
         findings = st.text_area(
@@ -1221,12 +1308,17 @@ def render_physician_form(examination, ai, historical=False, has_image=True,
         key=f"{prefix}_diagnosis",
     )
 
-    plans = st.text_area(
-        "Plans / Orders",
-        value=examination.get("plans_orders") or "",
-        height=100,
-        key=f"{prefix}_plans",
-    )
+    plans = plans_value
+    if plans is None:
+        plans = render_plans_orders_field(examination, historical=historical)
+
+    with st.container(key=f"rx_prescription_editor_{exam_id}"):
+        prescriptions = render_prescription_editor(
+            examination,
+            prefix,
+            patient=patient,
+            historical=historical,
+        )
 
     lab_requests = lab_request_selector(
         exam_id, current_user_id(), prefix
@@ -1340,6 +1432,7 @@ def render_physician_form(examination, ai, historical=False, has_image=True,
         "impression": impression,
         "diagnosis": diagnosis,
         "plans": plans,
+        "prescription_text": prescriptions,
         "lab_requests": lab_requests,
         "disposition": disposition,
         "disposition_notes": disposition_notes,
@@ -1574,6 +1667,9 @@ def render_report_actions(
             confirmed_label=training_values["label"],
             diagnosis=form_values["diagnosis"].strip() or None,
             plans_orders=form_values["plans"].strip() or None,
+            medication_prescription=(
+                form_values.get("prescription_text", "").strip() or None
+            ),
             disposition=form_values["disposition"],
             disposition_notes=(
                 form_values["disposition_notes"].strip() or None
@@ -1620,6 +1716,17 @@ def render_report_actions(
                      + follow_up_result.get("message", "Unknown error"))
             return
 
+        prescription_text = form_values.get("prescription_text", "").strip()
+        if prescription_text:
+            st.session_state["review_prescription_print"] = {
+                "patient": patient,
+                "examination": {
+                    **examination,
+                    "diagnosis": form_values["diagnosis"].strip(),
+                },
+                "prescription_text": prescription_text,
+            }
+
         clear_review_state()
         remember("X-Ray reviewed successfully. Examination completed.")
         st.rerun()
@@ -1631,6 +1738,124 @@ def render_report_actions(
 # ============================================================
 # REPORT PAGE
 # ============================================================
+
+def build_prescription_document(patient, examination, prescription_text, auto_print=False):
+    hospital = {}
+    try:
+        hospital = next(
+            (item for item in get_all_hospitals()
+             if str(item.get("hospital_id")) == str(patient.get("hospital_id"))),
+            {},
+        )
+    except Exception:
+        pass
+
+    hospital_name = hospital.get("hospital_name") or "LUNGSIGHT MEDICAL CENTER"
+    hospital_address = hospital.get("address") or ""
+    hospital_phone = hospital.get("contact_number") or ""
+    hospital_email = hospital.get("email") or ""
+    logo_url = hospital.get("hospital_logo_url") or ""
+    logo = (
+        f"<img class='hospital-logo' src='{html_escape(str(logo_url), quote=True)}' alt='Hospital logo'>"
+        if logo_url else ""
+    )
+
+    dob = patient.get("date_of_birth")
+    age = ""
+    try:
+        birth_date = date.fromisoformat(str(dob)[:10])
+        today = date.today()
+        age = str(today.year - birth_date.year - ((today.month, today.day) < (birth_date.month, birth_date.day)))
+    except Exception:
+        pass
+
+    name = html_escape(patient_name(patient) or "")
+    code = html_escape(str(patient_code(patient) or ""))
+    sex = html_escape(str(patient.get("sex") or ""))
+    address = html_escape(str(patient.get("address") or ""))
+    diagnosis = html_escape(str(examination.get("diagnosis") or ""))
+    date_text = html_escape(format_date_only(examination_datetime(examination)))
+    doctor = current_user()
+    doctor_name = html_escape(full_name(
+        doctor.get("first_name"), doctor.get("middle_name"),
+        doctor.get("last_name"), doctor.get("suffix"),
+    ) or "Attending Physician")
+
+    phone = html_escape(str(patient.get("phone_number") or patient.get("contact_number") or ""))
+    dob_text = ""
+    try:
+        dob_text = format_date_only(dob)
+    except Exception:
+        dob_text = str(dob or "")
+    prescription_html = html_escape(str(prescription_text or ""))
+
+    print_script = "<script>window.onload = function () { window.print(); };</script>" if auto_print else ""
+    return f"""
+    <!doctype html><html><head><meta charset='utf-8'><title>Prescription - {name}</title>
+    <style>
+      @page {{ size: A4; margin: 16mm; }}
+      * {{ box-sizing: border-box; }}
+      body {{ margin: 0; padding: 24px; color: #111827; font-family: Arial, sans-serif; font-size: 12px; }}
+      .sheet {{ max-width: 900px; margin: 0 auto; background: #fff; }}
+      .header {{ display:flex; align-items:center; gap:16px; border-bottom:2px solid #0f7c88; padding-bottom:14px; }}
+      .hospital-logo {{ max-width:72px; max-height:72px; object-fit:contain; }}
+      .hospital h1 {{ font-size:18px; margin:0 0 5px; color:#0f3440; }}
+      .hospital p {{ margin:2px 0; color:#53616a; font-size:10px; }}
+      h2 {{ text-align:center; letter-spacing:2px; margin:24px 0 18px; font-size:18px; }}
+      .patient {{ padding:12px 0 10px; border-bottom:3px double #111; line-height:1.9; }}
+      .patient-row {{ display:flex; align-items:baseline; gap:8px; }}
+      .patient-row b {{ min-width:75px; }} .fill {{ flex:1; border-bottom:1px solid #555; min-height:18px; }}
+      .diagnosis {{ margin:16px 0 6px; line-height:1.5; }}
+      .rx {{ font-family:Georgia,serif; font-size:43px; font-weight:bold; color:#111; margin:10px 0 2px; }}
+      .prescription {{ min-height:260px; white-space:pre-wrap; line-height:1.65; font-family:Georgia,serif; font-size:15px; padding:5px 2px 20px; }}
+      .refill {{ margin-top:24px; border-bottom:3px double #111; padding:0 10px 18px; font-size:11px; }}
+      .signature {{ display:flex; justify-content:flex-end; margin-top:28px; }}
+      .signature-box {{ width:245px; text-align:center; line-height:1.5; }}
+      .signature-line {{ border-top:1px solid #111; margin-bottom:5px; }}
+      .signature-box b {{ display:block; }} .doctor-label {{ display:block; font-size:9px; letter-spacing:.6px; text-transform:uppercase; color:#53616a; margin-bottom:2px; }} .disclaimer {{ margin-top:25px; border-top:1px solid #cbd5e1; padding-top:8px; color:#64748b; font-size:9px; }}
+      @media print {{ body {{ padding:0; }} .sheet {{ max-width:none; }} }}
+    </style></head><body>
+      <main class='sheet'>
+        <div class='header'>{logo}<div class='hospital'><h1>{html_escape(str(hospital_name).upper())}</h1>
+        <p>{html_escape(str(hospital_address))}</p><p>{html_escape(str(hospital_phone))} {html_escape(str(hospital_email))}</p></div></div>
+        <h2>PRESCRIPTION</h2>
+        <section class='patient'>
+          <div class='patient-row'><b>Name:</b><span class='fill'>{name}</span><b>DOB:</b><span class='fill'>{html_escape(dob_text)}</span></div>
+          <div class='patient-row'><b>Phone:</b><span class='fill'>{phone}</span><b>Age / Sex:</b><span class='fill'>{html_escape(age)} {('/ ' + sex) if sex else ''}</span></div>
+          <div class='patient-row'><b>Address:</b><span class='fill'>{address}</span></div>
+          <div class='patient-row'><b>Patient ID:</b><span class='fill'>{code}</span><b>Date:</b><span class='fill'>{date_text}</span></div>
+        </section>
+        <section class='diagnosis'><b>Diagnosis / Indication:</b> {diagnosis}</section>
+        <div class='rx'>Rx</div>
+        <div class='prescription'>{prescription_html}</div>
+        <div class='refill'>Do not refill ☐ &nbsp;&nbsp; Refill ______ times</div>
+        <div class='signature'><div class='signature-box'><div class='signature-line'></div><span class='doctor-label'>Doctor's Name</span><b>Dr. {doctor_name}</b></div></div>
+        <div class='disclaimer'>Prescription authored by the attending physician. Verify the patient and prescription details before dispensing.</div>
+      </main>{print_script}
+    </body></html>
+    """
+
+
+def render_prescription_print_page(payload):
+    if st.button("Back to Review Patient", key="review_prescription_back", icon=":material/arrow_back:"):
+        st.session_state.pop("review_prescription_print", None)
+        st.session_state.pop("review_examination", None)
+        st.session_state.pop("review_patient", None)
+        st.rerun()
+
+    patient = payload["patient"]
+    examination = payload["examination"]
+    prescription_text = payload["prescription_text"]
+    page_header("Prescription Ready to Print", f"{patient_name(patient)} · {patient_code(patient)}")
+    st.caption("Review the physician-authored medication order, then print or save it as PDF from your browser.")
+    document = build_prescription_document(patient, examination, prescription_text)
+    components.html(document, height=760, scrolling=True)
+    if st.button("Print Prescription", key="review_prescription_print_button", type="primary", icon=":material/print:"):
+        components.html(
+            build_prescription_document(patient, examination, prescription_text, auto_print=True),
+            height=0,
+            width=0,
+        )
 
 def render_review_report_page(patient, examination):
 
@@ -1725,11 +1950,21 @@ def render_review_report_page(patient, examination):
             key_prefix=f"review_{exam_id}",
         )
 
+        st.markdown("<p class='rx-form-divider'></p>", unsafe_allow_html=True)
+        interpretation = render_physician_interpretation_fields(examination)
+        plans = render_plans_orders_field(examination)
+
     with right_col:
 
         render_ai_result_card(ai)
 
-        form_values = render_physician_form(examination, ai)
+        form_values = render_physician_form(
+            examination,
+            ai,
+            patient=patient,
+            interpretation=interpretation,
+            plans_value=plans,
+        )
 
         render_followup_card(examination, form_values["disposition"])
 
@@ -1892,6 +2127,11 @@ def show():
     selected_patient = st.session_state.get("review_patient")
 
     with st.container(key="physician_review_patient_root"):
+
+        prescription_payload = st.session_state.get("review_prescription_print")
+        if prescription_payload:
+            render_prescription_print_page(prescription_payload)
+            return
 
         if selected_exam and selected_patient:
             render_review_report_page(selected_patient, selected_exam)

@@ -225,12 +225,20 @@ if not st.session_state.logged_in:
         None,
     )
 
-    hide_streamlit_sidebar()
-
     public_page = st.session_state.get("public_page", "home")
+
+    # Public marketing pages stay distraction-free; the interactive demo
+    # uses the native sidebar as its workspace navigation.
+    if public_page != "demo":
+        hide_streamlit_sidebar()
 
     if public_page == "login":
         show_login()
+
+    elif public_page == "demo":
+        from screens.demo import show_demo
+        show_demo()
+
     else:
         show_homepage()
 

@@ -118,13 +118,20 @@ def show_hero():
             )
             st.markdown(hero_text_html, unsafe_allow_html=True)
 
-            cta_cols = st.columns([1.2, 1.1], gap="medium")
+            cta_cols = st.columns([1.1, 1.1, 1.0], gap="medium")
+
             with cta_cols[0]:
                 with st.container(key="hero_portal_btn"):
                     if st.button("Access Staff Portal", key="btn_hero_portal", width="stretch"):
                         go_to_login()
 
             with cta_cols[1]:
+                with st.container(key="hero_demo_btn"):
+                    if st.button("View Interactive Demo", key="btn_hero_demo", width="stretch", type="primary"):
+                        st.session_state["public_page"] = "demo"
+                        st.rerun()
+
+            with cta_cols[2]:
                 with st.container(key="hero_plans_btn"):
                     if st.button("Explore Hospital Plans", key="btn_hero_plans", width="stretch"):
                         st.session_state["scroll_to_plans"] = True
