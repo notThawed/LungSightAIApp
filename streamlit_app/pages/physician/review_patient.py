@@ -1780,6 +1780,13 @@ def build_prescription_document(patient, examination, prescription_text, auto_pr
         doctor.get("first_name"), doctor.get("middle_name"),
         doctor.get("last_name"), doctor.get("suffix"),
     ) or "Attending Physician")
+    doctor_prc = html_escape(str(
+        doctor.get("prc_number") or doctor.get("user_prc_number") or ""
+    ))
+    doctor_prc_html = (
+        f"<span class='doctor-prc'>PRC License No.: {doctor_prc}</span>"
+        if doctor_prc else ""
+    )
 
     phone = html_escape(str(patient.get("phone_number") or patient.get("contact_number") or ""))
     dob_text = ""
@@ -1810,9 +1817,9 @@ def build_prescription_document(patient, examination, prescription_text, auto_pr
       .prescription {{ min-height:260px; white-space:pre-wrap; line-height:1.65; font-family:Georgia,serif; font-size:15px; padding:5px 2px 20px; }}
       .refill {{ margin-top:24px; border-bottom:3px double #111; padding:0 10px 18px; font-size:11px; }}
       .signature {{ display:flex; justify-content:flex-end; margin-top:28px; }}
-      .signature-box {{ width:245px; text-align:center; line-height:1.5; }}
+      .signature-box {{ width:360px; text-align:center; line-height:1.5; }}
       .signature-line {{ border-top:1px solid #111; margin-bottom:5px; }}
-      .signature-box b {{ display:block; }} .doctor-label {{ display:block; font-size:9px; letter-spacing:.6px; text-transform:uppercase; color:#53616a; margin-bottom:2px; }} .disclaimer {{ margin-top:25px; border-top:1px solid #cbd5e1; padding-top:8px; color:#64748b; font-size:9px; }}
+      .signature-box b {{ display:block; }} .doctor-label {{ display:block; font-size:9px; letter-spacing:.6px; text-transform:uppercase; color:#53616a; margin-bottom:2px; }} .doctor-details {{ display:flex; justify-content:space-between; align-items:baseline; gap:10px; }} .doctor-prc {{ font-size:10px; white-space:nowrap; }} .disclaimer {{ margin-top:25px; border-top:1px solid #cbd5e1; padding-top:8px; color:#64748b; font-size:9px; }}
       @media print {{ body {{ padding:0; }} .sheet {{ max-width:none; }} }}
     </style></head><body>
       <main class='sheet'>
@@ -1829,7 +1836,7 @@ def build_prescription_document(patient, examination, prescription_text, auto_pr
         <div class='rx'>Rx</div>
         <div class='prescription'>{prescription_html}</div>
         <div class='refill'>Do not refill ☐ &nbsp;&nbsp; Refill ______ times</div>
-        <div class='signature'><div class='signature-box'><div class='signature-line'></div><span class='doctor-label'>Doctor's Name</span><b>Dr. {doctor_name}</b></div></div>
+        <div class='signature'><div class='signature-box'><div class='signature-line'></div><span class='doctor-label'>Doctor's Name</span><div class='doctor-details'><b>Dr. {doctor_name}</b>{doctor_prc_html}</div></div></div>
         <div class='disclaimer'>Prescription authored by the attending physician. Verify the patient and prescription details before dispensing.</div>
       </main>{print_script}
     </body></html>

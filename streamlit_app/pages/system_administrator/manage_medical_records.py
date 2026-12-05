@@ -20,6 +20,7 @@ import streamlit as st
 # LUNGSIGHT_GEOSPATIAL_RECORDS_FIX_20261118
 from backend.backend_utils.examination_record_utils import finalized_examination_records
 import streamlit.components.v1 as components
+from html import escape as html_escape
 
 from datetime import datetime, date
 from zoneinfo import ZoneInfo
@@ -1121,11 +1122,17 @@ def trigger_print_report(patient, exam, request, ai):
     hospital_email = hospital.get("email", "info@lungsight.com")
 
     doctor_name = "Attending Physician"
+    doctor_prc = ""
     reviewed_by = exam.get("reviewed_by")
     if reviewed_by:
         doctor = get_hospital_staff_member(reviewed_by)
         if doctor:
             doctor_name = f"Dr. {doctor.get('user_fname')} {doctor.get('user_lname')}"
+            doctor_prc = doctor.get("user_prc_number") or ""
+    doctor_prc_html = (
+        f'<div style="font-size: 12px;">PRC License No.: {html_escape(str(doctor_prc))}</div>'
+        if doctor_prc else ""
+    )
 
     ai_findings = (ai or {}).get("ai_findings", "No AI Result")
     ai_type = (ai or {}).get("pneumonia_type", "")
@@ -1230,7 +1237,7 @@ def trigger_print_report(patient, exam, request, ai):
         <div class="content" style="white-space: pre-wrap;">{doc_diagnosis}</div>
         <div class="signature">
             <div class="signature-line"></div>
-            <div style="margin-top: 5px; font-weight: bold;">{doctor_name}</div>
+            <div style="margin-top: 5px; display:flex; justify-content:flex-end; align-items:baseline; gap:16px; font-weight: bold;">{html_escape(doctor_name)}{doctor_prc_html}</div>
             <div style="font-size: 12px;">Attending Physician</div>
         </div>
         <div class="footer">
