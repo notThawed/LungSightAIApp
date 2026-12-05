@@ -144,4 +144,5 @@ test("checked-in appointments show as Arrived", () => {
   assert.equal(appointmentDisplayStatus("Scheduled", true), "Arrived");
   assert.equal(appointmentDisplayStatus("Scheduled", false), "Scheduled");
   assert.equal(appointmentDisplayStatus("Completed", true), "Completed");
+  assert.equal(appointmentDisplayStatus("Missed", false), "No show");
 });

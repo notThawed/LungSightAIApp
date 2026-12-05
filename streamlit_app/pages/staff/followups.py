@@ -24,9 +24,10 @@ from backend.backend_utils.followup_utils import (
     cancel_follow_up,
     reschedule_follow_up,
     save_follow_up_consent,
+    manila_today,
 )
 
-from backend.fetches import get_examination_consents
+from backend.fetches import get_examination_consents, convert_to_manila_time
 
 from streamlit_app.components.ui import (
     page_header,
@@ -143,6 +144,31 @@ def is_overdue(fu):
     d = fu_date_obj(fu)
     return d is not None and d < date.today()
 
+
+def can_check_in(fu):
+    """Active and not yet checked in, or Missed earlier today (late arrival)."""
+    if fu.get("follow_up_examination_id") or fu.get("checked_in_at"):
+        return False
+    status = fu.get("status")
+    return status in ACTIVE_STATUSES or (status == "Missed" and fu_date_obj(fu) == manila_today())
+
+
+def front_desk_note(fu):
+    """What the mobile front desk recorded, while the patient is not yet checked in."""
+    if fu.get("follow_up_examination_id") or fu.get("checked_in_at"):
+        return None
+
+    def clock(value):
+        moment = convert_to_manila_time(value)
+        return moment.strftime("%I:%M %p").lstrip("0") if moment else "—"
+
+    if fu.get("arrived_at"):
+        late = " (late)" if fu.get("missed_at") else ""
+        return f"At the front desk since {clock(fu['arrived_at'])}{late} — ready for check-in"
+    if fu.get("status") in ACTIVE_STATUSES and fu.get("hold_until"):
+        return f"On the way — held until {clock(fu['hold_until'])}"
+    return None
+
 def follow_up_progress_message(fu):
     if not fu.get("follow_up_examination_id"):
         return None
@@ -164,6 +190,19 @@ def follow_up_progress_message(fu):
 # ============================================================
 # STATUS
 # ============================================================
+
+CANCEL_REASON_LABELS = {
+    "patient_request": "Patient request",
+    "seen_earlier": "Seen earlier",
+    "duplicate": "Duplicate",
+    "other": "Other",
+}
+
+
+def status_label(status):
+    """Stored status Missed is shown as "No show" (2 hours after the appointment time)."""
+    return "No show" if status == "Missed" else (status or "—")
+
 
 def status_tone(status):
     s = str(status or "").strip().lower()
@@ -506,6 +545,7 @@ def render_filter_bar():
     status_filter = status_col.selectbox(
         "Status",
         STATUS_OPTIONS,
+        format_func=status_label,
         key="staff_fu_status_filter",
         label_visibility="collapsed",
     )
@@ -597,10 +637,13 @@ def render_fu_card(fu, show_arrived=True):
             )
 
         with cols[4]:
-            pill(status, status_tone(status))
+            pill(status_label(status), status_tone(status))
             progress = follow_up_progress_message(fu)
             if progress:
                 st.caption(progress)
+            note = front_desk_note(fu)
+            if note:
+                st.caption(note)
 
         btn_cols = st.columns([1, 1, 1, 4, 1], vertical_alignment="center")
 
@@ -609,12 +652,9 @@ def render_fu_card(fu, show_arrived=True):
                 go_to_fu_detail(fu)
 
         with btn_cols[1]:
-            if (
-                show_arrived
-                and status in ACTIVE_STATUSES
-                and not fu.get("follow_up_examination_id")
-            ):
-                if st.button("Arrived", key=f"sf_fu_arrived_{fu_id}", icon=":material/check_circle:", type="primary", use_container_width=True):
+            if show_arrived and can_check_in(fu):
+                label = "Arrived late" if status == "Missed" else "Arrived"
+                if st.button(label, key=f"sf_fu_arrived_{fu_id}", icon=":material/check_circle:", type="primary", use_container_width=True):
                     st.session_state["staff_fu_arrival_target"] = fu
                     st.rerun()
 
@@ -807,8 +847,8 @@ def render_landing():
             with col_action:
                 st.markdown(
                     pill(
-                        next_fu.get("status")
-                        or "Scheduled",
+                        status_label(next_fu.get("status")
+                                     or "Scheduled"),
                         status_tone(
                             next_fu.get("status")
                         ),
@@ -990,8 +1030,13 @@ def render_fu_detail():
             # Appointment status
             "<div class='sf-card-row'>"
             f"<span>Status</span>"
-            f"<b>{pill(status, status_tone(status))}</b>"
+            f"<b>{pill(status_label(status), status_tone(status))}</b>"
             "</div>"
+            + (
+                "<div class='sf-card-row'><span>Cancel reason</span>"
+                f"<b>{safe(CANCEL_REASON_LABELS.get(fu.get('cancel_reason'), fu.get('cancel_reason')))}</b></div>"
+                if status == "Cancelled" and fu.get("cancel_reason") else ""
+            ) +
 
             # Scheduled date
             "<div class='sf-card-row'>"
@@ -1082,7 +1127,7 @@ def render_fu_detail():
             f"<b>{safe(format_appointment(prev_fu))}</b>"
             "</div>"
             "<div class='sf-card-row'>"
-            f"<span>Status</span><b>{pill(prev_fu.get('status') or '—', status_tone(prev_fu.get('status')))}</b>"
+            f"<span>Status</span><b>{pill(status_label(prev_fu.get('status')), status_tone(prev_fu.get('status')))}</b>"
             "</div>"
             "</div>",
             unsafe_allow_html=True,
@@ -1094,9 +1139,9 @@ def render_fu_detail():
 
     col_arrive, col_resched, col_cancel = st.columns(3)
 
-    if status in ACTIVE_STATUSES and not fu.get("follow_up_examination_id"):
+    if can_check_in(fu):
         if col_arrive.button(
-            "Mark as Arrived",
+            "Mark as Arrived (late)" if status == "Missed" else "Mark as Arrived",
             key=f"staff_fu_arrive_detail_{fu.get('follow_up_id')}",
             icon=":material/check_circle:",
             type="primary",
