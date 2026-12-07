@@ -494,12 +494,28 @@ def show_footer():
 def inject_smooth_scroll():
     """Enable smooth scrolling while returning to the homepage top on refresh."""
 
+    scroll_to_plans = bool(st.session_state.pop("scroll_to_plans", False))
+
     components.html(
         """
         <script>
         (function () {
             const win = window.parent;
             const doc = win.document;
+            const shouldScrollToPlans = __SCROLL_TO_PLANS__;
+
+            if (shouldScrollToPlans) {
+                let attempts = 0;
+                function scrollWhenPlansExist() {
+                    const plans = doc.querySelector("#plans");
+                    if (plans) {
+                        plans.scrollIntoView({ behavior: "smooth", block: "start" });
+                    } else if (attempts++ < 30) {
+                        win.requestAnimationFrame(scrollWhenPlansExist);
+                    }
+                }
+                win.requestAnimationFrame(scrollWhenPlansExist);
+            }
 
             // Prevent duplicate event listeners if Streamlit reruns the component.
             if (win.__lungsightSmoothScrollInitialized) {
@@ -552,17 +568,7 @@ def inject_smooth_scroll():
                 }
             }
 
-            // Handle the plans redirect requested by Streamlit.
-            const shouldScrollToPlans =
-                win.sessionStorage.getItem("lungsight_scroll_to_plans") === "true";
-
-            if (shouldScrollToPlans) {
-                win.sessionStorage.removeItem("lungsight_scroll_to_plans");
-
-                win.requestAnimationFrame(function () {
-                    scrollToHash("#plans");
-                });
-            } else if (navigationType !== "reload") {
+            if (navigationType !== "reload" && !shouldScrollToPlans) {
                 // Support direct links containing a section fragment.
                 const initialHash = win.location.hash;
 
@@ -616,7 +622,7 @@ def inject_smooth_scroll():
             });
         })();
         </script>
-        """,
+        """.replace("__SCROLL_TO_PLANS__", str(scroll_to_plans).lower()),
         height=0
     )
 

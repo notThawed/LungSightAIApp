@@ -18,7 +18,10 @@ from streamlit_folium import st_folium
 from backend.supabase_client import admin_supabase
 from backend.geospatial_backend.geospatial_utils import AGE_GROUPS, month_shift
 from backend.geospatial_backend.patient_location_utils import catalog_by_hospital
-from backend.geospatial_backend.incidence_cases import first_recorded_confirmed_cases
+from backend.geospatial_backend.incidence_cases import (
+    all_recorded_confirmed_cases,
+    first_recorded_confirmed_cases,
+)
 from backend.geospatial_backend.incidence_population import (
     build_incidence_rows, population_api_release,
 )
@@ -80,15 +83,15 @@ def monthly_counts(hospital_id, year, month, age, sex):
             first_recorded_confirmed_cases(hospital_id, year, month).items()}
 
 
-def summary_rows_real(catalog, chosen, current, previous):
-    return build_incidence_rows(catalog, chosen, current, previous)
+def summary_rows_real(catalog, chosen, current, previous, previous_label="Previous month"):
+    return build_incidence_rows(catalog, chosen, current, previous, previous_label)
 
 
 def month_options():
     now=date.today(); return [month_shift(now.year,now.month,-i) for i in range(0,25)]
 
 
-def make_map(rows, mode, selected, hospital):
+def make_map(rows, mode, selected, hospital, case_period="Current month"):
     coords = [(float(r['Latitude (approx.)']), float(r['Longitude (approx.)']))
               for r in rows if r.get('Latitude (approx.)') is not None
               and r.get('Longitude (approx.)') is not None]
@@ -108,8 +111,9 @@ def make_map(rows, mode, selected, hospital):
         label = row['Incidence level']
         color = COLORS.get(label, COLORS['Unavailable'])
         marker_size = 6 + min(15, (incidence or 0) / max(1, max_rate) * 15)
+        count_label = "Unique confirmed patients" if case_period == "All recorded cases" else "Newly recorded cases"
         detail = (
-            f'<b>{escape(name)}</b><br>Newly recorded cases: {count}'
+            f'<b>{escape(name)}</b><br>{count_label}: {count}'
             f'<br>2024 census population: {row["Population (2024)"] if row["Population (2024)"] is not None else "Unavailable"}'
             f'<br>Incidence / 100k: {incidence if incidence is not None else "Unavailable"}'
             f'<br>Relative rate ratio: {ratio if ratio is not None else "Unavailable"}'
@@ -120,7 +124,7 @@ def make_map(rows, mode, selected, hospital):
             color='#fff' if name == selected else color,
             weight=3 if name == selected else 1,
             fill=True, fill_color=color, fill_opacity=.83,
-            tooltip=f'{name} — {count} newly recorded cases',
+            tooltip=f'{name} — {count} {count_label.casefold()}',
             popup=folium.Popup(detail, max_width=310),
         ).add_to(m)
     if hospital.get('latitude') is not None and hospital.get('longitude') is not None:
@@ -180,7 +184,7 @@ def excel_export(rows,trend,hospital_name,label):
 def show():
     if CSS.is_file():
         html('<style>'+CSS.read_text(encoding='utf-8')+'</style>')
-    html('<div class="geo-hero"><div class="geo-eyebrow">LungSightAI · Analytics & Monitoring</div><div class="geo-title">Geospatial Case Monitoring</div><div class="geo-sub">First-recorded clinician-confirmed pneumonia patients by barangay, adjusted for PSA 2024 population</div></div>')
+    html('<div class="geo-hero"><div class="geo-eyebrow">LungSightAI · Analytics & Monitoring</div><div class="geo-title">Geospatial Case Monitoring</div><div class="geo-sub">Clinician-confirmed pneumonia cases by barangay, with all-time and current-month views, adjusted for PSA 2024 population</div></div>')
     try:
         hospital = hospital_context()
         geo_rows = load_geo_catalog(hospital["hospital_id"])
@@ -192,7 +196,6 @@ def show():
     if not catalog:
         st.info('No patient records with barangay addresses exist for this hospital yet.')
         return
-    # No manual geographic filters; report is for the current PH month.
     from datetime import datetime
     from zoneinfo import ZoneInfo
     today = datetime.now(ZoneInfo("Asia/Manila")).date()
@@ -202,21 +205,45 @@ def show():
     age, sex = "All ages", "All"
     previous_year, previous_month = month_shift(year, month, -1)
     hid = str(hospital["hospital_id"])
+    case_period = st.selectbox(
+        "Case period",
+        ["All recorded cases", "Current month"],
+        index=0,
+        key="geo_case_period",
+        help="All recorded cases counts each patient once if they have a completed, clinician-confirmed pneumonia examination.",
+    )
     try:
-        current = monthly_counts(hid, year, month, age, sex)
-        prior = monthly_counts(hid, previous_year, previous_month, age, sex)
+        monthly_current = monthly_counts(hid, year, month, age, sex)
+        monthly_prior = monthly_counts(hid, previous_year, previous_month, age, sex)
+        if case_period == "All recorded cases":
+            current = all_recorded_confirmed_cases(hid)
+            month_start = datetime(year, month, 1, tzinfo=ZoneInfo("Asia/Manila"))
+            prior = all_recorded_confirmed_cases(hid, before=month_start)
+            prior_label = "Cumulative cases before this month"
+            period_label = "All recorded history"
+        else:
+            current = monthly_current
+            prior = monthly_prior
+            prior_label = "Previous month"
+            period_label = period
     except Exception as exc:
         st.error(f"Could not load confirmed cases from Supabase: {exc}")
         return
-    rows, incidence_meta = summary_rows_real(catalog,chosen,current,prior)
+    rows, incidence_meta = summary_rows_real(
+        catalog, chosen, current, prior, previous_label=prior_label
+    )
     from collections import Counter
 
     level_counts = Counter(
         row["Incidence level"] for row in rows
     )
 
+    period_description = (
+        "all-time unique confirmed patients" if case_period == "All recorded cases"
+        else f"first-recorded cases in {period}"
+    )
     st.caption(
-        "Incidence classification: "
+        f"Showing {period_description}. Incidence classification: "
         + " | ".join(
             f"{level}: {level_counts.get(level, 0)}"
             for level in (
@@ -231,7 +258,7 @@ def show():
     reference = incidence_meta['reference_incidence']
     reference_label = f'{reference:,.2f}' if reference is not None else 'Unavailable'
     st.caption(
-        f"Study-area reference: {reference_label} first-recorded cases per 100,000 "
+        f"Study-area reference: {reference_label} {period_description} per 100,000 "
         f"(population-weighted across {incidence_meta['covered_barangays']} "
         f"mapped patient barangays; PSA-derived {incidence_meta['census_year']} population)."
     )
@@ -246,12 +273,19 @@ def show():
     except Exception:
         st.caption('Population API release information is currently unavailable.')
     total = sum(current.get(key,0) for key in chosen)
-    prior_total = sum(prior.get(key,0) for key in chosen)
+    monthly_total = sum(monthly_current.get(key, 0) for key in chosen)
+    monthly_prior_total = sum(monthly_prior.get(key, 0) for key in chosen)
     highest = next((r['Barangay'] for r in rows if (r['Incidence / 100k'] or 0) > 0), '—')
-    change = f'{(total-prior_total)/prior_total:+.1%}' if prior_total else 'N/A'
-    kpis = [('Recorded cases',str(total)),
+    change = f'{(monthly_total-monthly_prior_total)/monthly_prior_total:+.1%}' if monthly_prior_total else 'N/A'
+    kpis = [('Cases in view',str(total)),
             ('Barangays with cases',f'{sum(current.get(key,0)>0 for key in chosen)} / {len(chosen)}'),
-            ('Highest-incidence barangay',highest),('Month-over-month change',change)]
+            ('Highest-incidence barangay',highest),('New cases vs previous month',change)]
+    if total == 0:
+        st.info(
+            "No completed, admitted, or discharged examinations with a confirmed "
+            "pneumonia diagnosis were found for patients with mapped barangay locations. "
+            "AI predictions alone are not counted as confirmed cases."
+        )
     for col,(label,value) in zip(st.columns(4),kpis):
         with col:
             html(f'<div class="geo-kpi"><div class="geo-kpi-label">{escape(label)}</div><div class="geo-kpi-value">{escape(value)}</div></div>')
@@ -261,7 +295,7 @@ def show():
         section('Geographic Distribution')
         mode = 'Hotspots'  # No manually selected map filter
         selected = st.session_state.get('geo_selected')
-        result = st_folium(make_map(rows,mode,selected,hospital),height=510,width=None,
+        result = st_folium(make_map(rows,mode,selected,hospital,case_period=case_period),height=510,width=None,
                            use_container_width=True,key=f'geo_map_{hid}_{mode}',
                            returned_objects=['last_object_clicked_tooltip'])
         tooltip = (result or {}).get('last_object_clicked_tooltip') or ''
@@ -283,7 +317,7 @@ def show():
         if st.session_state.get('geo_detail_open'):
             r = next((x for x in rows if x['Barangay']==st.session_state['geo_detail_open']),None)
             if r:
-                html(f'<div class="geo-note"><b>{escape(r["Barangay"])}</b><br>Confirmed cases: <b>{r["Recorded cases"]}</b><br>Population (2024): <b>{r["Population (2024)"] if r["Population (2024)"] is not None else "Unavailable"}</b><br>Incidence / 100k: <b>{r["Incidence / 100k"] if r["Incidence / 100k"] is not None else "Unavailable"}</b><br>Relative rate ratio: <b>{r["Relative rate ratio"] if r["Relative rate ratio"] is not None else "Unavailable"}</b><br>Relative incidence: <b>{escape(r["Incidence level"])}</b><br>Previous month: {r["Previous month"]}<br>Change: {r["Change (%)"] if r["Change (%)"] is not None else "N/A"}%</div>')
+                html(f'<div class="geo-note"><b>{escape(r["Barangay"])}</b><br>Confirmed cases: <b>{r["Recorded cases"]}</b><br>Population (2024): <b>{r["Population (2024)"] if r["Population (2024)"] is not None else "Unavailable"}</b><br>Incidence / 100k: <b>{r["Incidence / 100k"] if r["Incidence / 100k"] is not None else "Unavailable"}</b><br>Relative rate ratio: <b>{r["Relative rate ratio"] if r["Relative rate ratio"] is not None else "Unavailable"}</b><br>Relative incidence: <b>{escape(r["Incidence level"])}</b><br>{escape(prior_label)}: {r[prior_label]}<br>Change: {r["Change (%)"] if r["Change (%)"] is not None else "N/A"}%</div>')
                 if st.button('Close summary',key='geo_close_summary'):
                     st.session_state.pop('geo_detail_open',None)
                     st.rerun()
@@ -305,16 +339,16 @@ def show():
         st.warning(f'{missing} barangay group(s) lack an approximate reference location. They remain in the table but cannot be plotted yet.')
     st.caption('Geocoded reference points may use Geoapify / OpenStreetMap data. Map tiles © OpenStreetMap contributors; use points only for approximate barangay visualisation.')
     section('Export Geospatial Report')
-    st.caption('Exports reflect this hospital and the current Philippine reporting month. PNG uses approximate barangay reference points, not patient homes or a screenshot of map tiles.')
+    st.caption(f'Exports reflect this hospital and {period_label}. PNG uses approximate barangay reference points, not patient homes or a screenshot of map tiles.')
     try:
-        png = png_export(rows,name,period)
+        png = png_export(rows,name,period_label)
         p1,p2,p3 = st.columns(3)
         with p1:
             st.download_button('Export PNG',png,file_name=f'geospatial_{year}_{month:02d}.png',mime='image/png',icon=':material/image:',use_container_width=True)
         with p2:
-            st.download_button('Export PDF',pdf_export(rows,name,period,png),file_name=f'geospatial_{year}_{month:02d}.pdf',mime='application/pdf',icon=':material/picture_as_pdf:',use_container_width=True)
+            st.download_button('Export PDF',pdf_export(rows,name,period_label,png),file_name=f'geospatial_{year}_{month:02d}.pdf',mime='application/pdf',icon=':material/picture_as_pdf:',use_container_width=True)
         with p3:
-            st.download_button('Export Excel',excel_export(rows,trend,name,period),file_name=f'geospatial_{year}_{month:02d}.xlsx',mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',icon=':material/table_view:',use_container_width=True)
+            st.download_button('Export Excel',excel_export(rows,trend,name,period_label),file_name=f'geospatial_{year}_{month:02d}.xlsx',mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',icon=':material/table_view:',use_container_width=True)
     except Exception as exc:
         st.error(f'Could not generate export: {exc}')
     html('<div class="geo-note"><b>Interpretation:</b> First hospital-recorded clinician-confirmed cases ÷ 2024 PSA census population × 100,000 (current PH month). Relative incidence categories compare to the population-weighted study-area reference. Not complete community surveillance, clinical case severity, transmission risk, or validated DOH alert levels.</div>')

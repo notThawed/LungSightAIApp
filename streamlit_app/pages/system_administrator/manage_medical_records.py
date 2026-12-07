@@ -19,6 +19,7 @@ Role permissions:
 import streamlit as st
 # LUNGSIGHT_GEOSPATIAL_RECORDS_FIX_20261118
 from backend.backend_utils.examination_record_utils import finalized_examination_records
+from backend.backend_utils.followup_utils import get_follow_ups_by_patient
 import streamlit.components.v1 as components
 from html import escape as html_escape
 
@@ -264,6 +265,16 @@ def format_time_only(value):
 # RISK / CONFIDENCE
 # ============================================================
 
+def consultation_sort_key(exam):
+    exam_date = parse_datetime(exam.get("examination_date") or exam.get("created_at"))
+    created_at = parse_datetime(exam.get("created_at"))
+    return (
+        exam_date.timestamp() if exam_date else float("inf"),
+        created_at.timestamp() if created_at else float("inf"),
+        str(exam.get("examination_id") or ""),
+    )
+
+
 def risk_from_ai_findings(ai_findings):
     if not ai_findings:
         return ("No AI Result", "slate")
@@ -449,13 +460,10 @@ def render_patient_hero(patient):
     contact = patient.get("contact_number") or "No contact"
     hospital = patient_hospital_name(patient)
 
-    initials = patient_initials(fname, lname)
-    avatar_class = "sa-dialog-avatar-female" if p_sex.lower() == "female" else "sa-dialog-avatar"
-
     st.markdown(
         f"""
         <div class="sa-dialog-hero">
-            <div class="{avatar_class}">{initials}</div>
+            <div class="mmr-patient-icon"><span class="material-symbols-rounded">person</span></div>
             <div class="sa-dialog-info">
                 <div class="sa-dialog-name">{full_n}</div>
                 <div class="sa-dialog-badges">
@@ -911,39 +919,7 @@ def render_patient_overview(patient):
     # Sleek Hero Banner
     render_patient_hero(patient)
 
-    st.markdown("<div class='sa-form-section-title' style='margin-top:1.5rem;'>Medical Record Archives</div>", unsafe_allow_html=True)
-
-    counts = count_category_items(patient)
-
-    col1, col2, col3 = st.columns(3, gap="medium", vertical_alignment="top")
-
-    with col1:
-        render_category_card(
-            patient,
-            CATEGORY_GENERAL,
-            "General Consults",
-            counts[CATEGORY_GENERAL],
-            "Initial examinations, preliminary evaluations, and baseline diagnostic reports.",
-        )
-
-    with col2:
-        render_category_card(
-            patient,
-            CATEGORY_FOLLOWUP,
-            "Follow-Up Examinations",
-            counts[CATEGORY_FOLLOWUP],
-            "Scheduled reassessments, treatment follow-ups, and interval scan comparisons.",
-        )
-
-    with col3:
-        render_category_card(
-            patient,
-            CATEGORY_EXTERNAL,
-            "External Records",
-            counts[CATEGORY_EXTERNAL],
-            "Outside clinical histories, previous imaging from other hospitals, and laboratory reports.",
-            allow_add=can_add_record(),
-        )
+    render_patient_history(patient)
 
 
 # ============================================================
@@ -995,14 +971,16 @@ def render_exam_list_card(exam):
             unsafe_allow_html=True,
         )
 
-        if st.button(
-            "View Details & AI Analysis",
-            key=f"mmr_exam_view_{exam_id}",
-            icon=":material/arrow_forward:",
-            type="primary",
-            width="stretch",
-        ):
-            go_to_examination(exam)
+        _, action_col = st.columns([3.5, 1.5], vertical_alignment="center")
+        with action_col:
+            if st.button(
+                "View Details & AI Analysis",
+                key=f"mmr_exam_view_{exam_id}",
+                icon=":material/arrow_forward:",
+                type="primary",
+                width="stretch",
+            ):
+                go_to_examination(exam)
 
 
 def render_record_list_card(record):
@@ -1029,15 +1007,160 @@ def render_record_list_card(record):
             unsafe_allow_html=True,
         )
 
-        if st.button(
-            "View Medical Record",
-            key=f"mmr_rec_view_{record_id}",
-            icon=":material/visibility:",
-            width="stretch",
+        _, action_col = st.columns([3.5, 1.5], vertical_alignment="center")
+        with action_col:
+            if st.button(
+                "View Medical Record",
+                key=f"mmr_rec_view_{record_id}",
+                icon=":material/visibility:",
+                width="stretch",
+            ):
+                st.session_state[KEY_EXTERNAL] = record
+                st.session_state.pop(KEY_EXTERNAL_SHOWN, None)
+                st.rerun()
+
+
+def render_patient_history(patient):
+    """Present the patient's consultations and linked follow-up chain together."""
+    patient_id = patient.get("patient_id")
+    exams = finalized_examination_records(
+        get_examinations_by_patient(patient_id) or []
+    )
+    general, follow_up_exams = split_examination_history(exams)
+    rounds = [
+        exam for exam in general
+        if (exam.get("examination_type") or "").strip().lower() == "inpatient round"
+    ]
+    general = [exam for exam in general if exam not in rounds]
+    general.sort(key=consultation_sort_key)
+    exam_by_id = {
+        str(exam.get("examination_id")): exam
+        for exam in exams
+        if exam.get("examination_id")
+    }
+    follow_up_rows = get_follow_ups_by_patient(patient_id) or []
+    visible_consult_ids = {str(exam.get("examination_id")) for exam in general}
+    linked_exam_ids = {
+        str(row.get("follow_up_examination_id"))
+        for row in follow_up_rows
+        if row.get("follow_up_examination_id")
+        and str(row.get("source_examination_id")) in visible_consult_ids
+    }
+
+    st.markdown(
+        f"<div class='mmr-history-header'><span class='material-symbols-rounded'>history</span>"
+        f"<div><h3>Clinical History</h3><p>Open a consultation to review connected examinations in order.</p></div>"
+        f"<b>{len(general)} consult{'s' if len(general) != 1 else ''}</b></div>",
+        unsafe_allow_html=True,
+    )
+
+    with st.container(key="mmr_patient_timeline"):
+        if not general:
+            empty_state("No completed general consults found for this patient.")
+
+        for consult_number, exam in enumerate(general, start=1):
+            exam_id = str(exam.get("examination_id"))
+            exam_date = exam.get("examination_date") or exam.get("created_at")
+            diagnosis = (exam.get("diagnosis") or "Clinical details available").strip()
+            if len(diagnosis) > 72:
+                diagnosis = diagnosis[:69] + "..."
+            source_rows = [
+                row for row in follow_up_rows
+                if str(row.get("source_examination_id")) == exam_id
+            ]
+            with st.expander(
+                f"General Consult {consult_number:02d}  ·  {format_date_only(exam_date)}  ·  {diagnosis}  ·  {len(source_rows)} follow-up(s)",
+                expanded=False,
+            ):
+                render_exam_list_card(exam)
+
+                source_ids = {str(row.get("follow_up_id")) for row in source_rows}
+                children = {}
+                roots = []
+                for row in source_rows:
+                    previous_id = str(row.get("previous_follow_up_id") or "")
+                    if previous_id and previous_id in source_ids:
+                        children.setdefault(previous_id, []).append(row)
+                    else:
+                        roots.append(row)
+                if source_rows and not roots:
+                    roots = source_rows
+
+                def render_follow_up(row, depth=0, ancestors=frozenset()):
+                    follow_up_id = str(row.get("follow_up_id") or "")
+                    if not follow_up_id or follow_up_id in ancestors:
+                        return
+                    linked_id = str(row.get("follow_up_examination_id") or "")
+                    linked_exam = exam_by_id.get(linked_id)
+                    sequence = (linked_exam or {}).get("follow_up_sequence")
+                    if sequence is not None:
+                        try:
+                            title = f"Follow-Up Examination {int(sequence):03d}"
+                        except (TypeError, ValueError):
+                            title = "Follow-Up Examination"
+                    else:
+                        code = row.get("follow_up_code") or follow_up_id[-6:]
+                        title = (
+                            "Follow-Up Examination"
+                            if linked_exam
+                            else f"Follow-Up Appointment {code}"
+                        )
+                    scheduled = row.get("follow_up_date")
+                    status = row.get("status") or "Scheduled"
+                    label = f"{title}  ·  {format_date_only(scheduled)}  ·  {status}"
+                    safe_id = follow_up_id.replace(" ", "_")
+                    with st.container(key=f"mmr_followup_level_{depth}_{safe_id}"):
+                        with st.expander(label, expanded=False):
+                            if linked_exam:
+                                render_exam_list_card(linked_exam)
+                            else:
+                                st.markdown(
+                                    "<div class='mmr-followup-pending'><span class='material-symbols-rounded'>event_available</span>"
+                                    f"<div><b>{html_escape(str(status))} follow-up</b><small>Scheduled for {format_date_only(scheduled)}. The examination will appear here after it is completed.</small></div></div>",
+                                    unsafe_allow_html=True,
+                                )
+                            for child in children.get(follow_up_id, []):
+                                render_follow_up(child, depth + 1, ancestors | {follow_up_id})
+
+                for row in roots:
+                    render_follow_up(row)
+
+        unlinked = [
+            exam for exam in follow_up_exams
+            if str(exam.get("examination_id")) not in linked_exam_ids
+        ]
+        if unlinked:
+            with st.expander(
+                f"Other Follow-Up Examinations  ·  {len(unlinked)} record(s)",
+                expanded=False,
+            ):
+                for exam in unlinked:
+                    render_exam_list_card(exam)
+
+        if rounds:
+            with st.expander(f"Inpatient Rounds  ·  {len(rounds)} record(s)", expanded=False):
+                for exam in rounds:
+                    render_exam_list_card(exam)
+
+        records = get_medical_records_by_patient(patient_id) or []
+        with st.expander(
+            f"External Medical Records  ·  {len(records)} record(s)",
+            expanded=False,
         ):
-            st.session_state[KEY_EXTERNAL] = record
-            st.session_state.pop(KEY_EXTERNAL_SHOWN, None)
-            st.rerun()
+            if can_add_record() and st.button(
+                "Add External Record",
+                key="mmr_history_add_external",
+                icon=":material/add:",
+                type="primary",
+                width="stretch",
+            ):
+                st.session_state[KEY_ADD_RECORD] = patient
+                st.rerun()
+            if records:
+                for record in records:
+                    render_record_list_card(record)
+            else:
+                st.caption("No external records have been added.")
 
 
 def render_category_list(patient, category):
@@ -1293,6 +1416,48 @@ def render_risk_card(ai_findings, ai_conf, pneumonia_type=None):
             {conf_block}
         </div>
         """,
+        unsafe_allow_html=True,
+    )
+
+
+def render_severity_assessment_card(exam):
+    curb_score = exam.get("curb65_score")
+    if curb_score is not None:
+        try:
+            score = int(curb_score)
+            tone = "green" if score <= 1 else "amber" if score == 2 else "red"
+            label = "Low Risk" if score <= 1 else "Moderate Risk" if score == 2 else "High Risk"
+            curb_html = f"<div>{pill(f'Score: {score} - {label}', tone)}</div>"
+        except (TypeError, ValueError):
+            curb_html = "<b>Not assessed</b>"
+    else:
+        curb_html = "<b>Not assessed</b>"
+
+    severity = str(exam.get("severity_status") or "").strip()
+    if severity and severity.lower() != "not assessed":
+        lowered = severity.lower()
+        tone = "green" if "low" in lowered else "amber" if "moderate" in lowered else "red" if "high" in lowered else "slate"
+        severity_html = f"<div>{pill(html_escape(severity), tone)}</div>"
+    else:
+        severity_html = "<b>Not assessed</b>"
+
+    prescription = str(exam.get("medication_prescription") or "").strip()
+    prescription_html = (
+        "<div class='pr-prescription-record'><b>Medication Prescription</b>"
+        f"<p>{html_escape(prescription)}</p></div>"
+        if prescription
+        else "<div class='pr-hero-row'><span>Medication Prescription</span><b>None recorded</b></div>"
+    )
+
+    st.markdown(
+        "<div class='pr-hero-card'>"
+        "<p class='pr-hero-eyebrow'>Severity Assessment</p>"
+        "<div class='pr-hero-row'><span>CURB-65 (Calculated)</span>"
+        f"{curb_html}</div>"
+        "<div class='pr-hero-row'><span>Physician Manual (Clinical)</span>"
+        f"{severity_html}</div>"
+        f"{prescription_html}"
+        "</div>",
         unsafe_allow_html=True,
     )
 
@@ -1814,6 +1979,7 @@ def render_examination_report(patient, exam):
     with left_col:
         with st.container(key="mmr_hero_left"):
             render_risk_card(ai_findings, ai_conf, pneumonia_type)
+            render_severity_assessment_card(exam)
             render_examination_details_card(exam)
 
     with right_col:
@@ -1995,7 +2161,7 @@ def show_add_medical_record_dialog(patient):
 
             remember("External medical record added successfully.")
             st.session_state.pop(KEY_ADD_RECORD, None)
-            st.session_state[KEY_CATEGORY] = CATEGORY_EXTERNAL
+            st.session_state.pop(KEY_CATEGORY, None)
             st.session_state.pop(KEY_EXAM, None)
             st.rerun()
 
@@ -2040,9 +2206,8 @@ def show():
             render_examination_report(selected_patient, selected_exam)
             return
 
-        if selected_patient and selected_category:
-            render_category_list(selected_patient, selected_category)
-            return
+        if selected_category:
+            st.session_state.pop(KEY_CATEGORY, None)
 
         if selected_patient:
             render_patient_overview(selected_patient)

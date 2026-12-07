@@ -25,8 +25,8 @@ PSGC_POPULATION_API = os.getenv(
     "https://psgc.billyjamesramos.com/api/v1",
 ).rstrip("/")
 CENSUS_YEAR = 2024
-LOW_UPPER = 0.85
-MODERATE_UPPER = 1.76
+LOW_UPPER = 1.00
+MODERATE_UPPER = 2.00
 
 
 def _psgc_digits(value: Any) -> str | None:
@@ -109,7 +109,8 @@ def classify_relative_incidence(cases: int, incidence: float | None,
 
 
 def build_incidence_rows(catalog: dict, chosen: list[str],
-                         current: dict, previous: dict) -> tuple[list[dict], dict]:
+                         current: dict, previous: dict,
+                         previous_label: str = "Previous month") -> tuple[list[dict], dict]:
     """Make map rows and a pooled reference based on valid observed barangays.
 
     The reference is calculated using the sum of covered population denominators
@@ -157,7 +158,7 @@ def build_incidence_rows(catalog: dict, chosen: list[str],
             "Incidence / 100k": round(incidence, 2) if incidence is not None else None,
             "Relative rate ratio": round(ratio, 3) if ratio is not None else None,
             "Incidence level": label,
-            "Previous month": prior,
+            previous_label: prior,
             "Change (%)": round((cases - prior) * 100 / prior, 1) if prior else None,
             "Latitude (approx.)": item.get("latitude"),
             "Longitude (approx.)": item.get("longitude"),

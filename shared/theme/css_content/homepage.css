@@ -1426,26 +1426,41 @@ footer,
     transform: translateY(0) !important;
 }
 
-/* Add a short preview note without giving the CTA a different button style. */
+/* Floating availability badge on the homepage demo CTA. */
 .st-key-hero_demo_btn {
     position: relative;
+    overflow: visible !important;
 }
-
-/* Small demo availability label beneath the button. */
 .st-key-hero_demo_btn::after {
-    content: "15-MINUTE FREE PRODUCT PREVIEW";
-    display: block;
-    text-align: center;
-    color: #71838d;
-    font-size: 8px;
+    content: "Free Demo";
+    position: absolute;
+    top: -7px;
+    right: 8px;
+    z-index: 3;
+    background: #038314;
+    color: #fff;
+    font-size: 9px;
     font-weight: 800;
-    letter-spacing: 1px;
-    margin-top: 8px;
+    letter-spacing: .4px;
+    padding: 3px 7px;
+    border-radius: 6px;
+    line-height: 1;
+    box-shadow: 0 2px 6px rgba(23, 134, 19, 0.45);
+    pointer-events: none;
+    animation: homepage-demo-pulse 1.8s ease-in-out infinite;
 }
 
-@media (max-width: 900px) {
-    .st-key-hero_demo_btn::after {
-        font-size: 7px;
-        letter-spacing: .5px;
-    }
+@keyframes homepage-demo-pulse {
+    0%, 100% { transform: scale(1); box-shadow: 0 2px 6px rgba(255,77,80,.45); }
+    50% { transform: scale(1.06); box-shadow: 0 3px 10px rgba(255,77,80,.65); }
+}
+
+.st-key-demo_expired_explore_btn [data-testid="stButton"] {
+    display: flex !important;
+    justify-content: flex-start !important;
+}
+.st-key-demo_expired_explore_btn [data-testid="stButton"] button {
+    width: auto !important;
+    min-width: 220px !important;
+    max-width: 260px !important;
 }

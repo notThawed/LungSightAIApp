@@ -92,29 +92,41 @@ def login_user(email, password):
     # 2. GET USER PROFILE
     # --------------------------------------------------------
 
-    profile_response = (
-        supabase
-        .table("user_profiles")
-        .select(
-            """
-            user_id,
-            user_fname,
-            user_mname,
-            user_lname,
-            user_contact_number,
-            profile_picture_url,
+    profile_fields = """
+        user_id,
+        user_fname,
+        user_mname,
+        user_lname,
+        user_contact_number,
+        user_prc_number,
+        profile_picture_url,
+        role_id,
+        hospital_id,
+        is_active,
+        roles (
             role_id,
-            hospital_id,
-            is_active,
-            roles (
-                role_id,
-                role_name
-            )
-            """
+            role_name
         )
-        .eq("user_id", user_id)
-        .execute()
-    )
+    """
+    try:
+        profile_response = (
+            supabase.table("user_profiles")
+            .select(profile_fields)
+            .eq("user_id", user_id)
+            .execute()
+        )
+    except Exception as profile_error:
+        error_code = getattr(profile_error, "code", None)
+        if error_code != "42703" and "user_prc_number" not in str(profile_error):
+            raise
+
+        # Keep authentication available while the PRC migration is pending.
+        profile_response = (
+            supabase.table("user_profiles")
+            .select(profile_fields.replace("user_prc_number,", ""))
+            .eq("user_id", user_id)
+            .execute()
+        )
 
     profiles = profile_response.data
 
@@ -329,6 +341,9 @@ def login_user(email, password):
             profile.get(
                 "user_contact_number"
             ),
+
+        "user_prc_number":
+            profile.get("user_prc_number"),
 
         # ----------------------------------------------------
         # Role

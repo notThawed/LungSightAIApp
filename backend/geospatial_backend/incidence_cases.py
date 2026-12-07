@@ -91,3 +91,54 @@ def first_recorded_confirmed_cases(hospital_id: str, year: int, month: int) -> d
         if start <= diagnosed_at < end:
             counts[_group_key(eligible[pid], code_lookup)] += 1
     return dict(counts)
+
+
+def all_recorded_confirmed_cases(hospital_id: str, before=None) -> dict:
+    """Count unique confirmed patients, optionally before a PH-local cutoff."""
+    if not hospital_id:
+        raise ValueError("hospital_id is required")
+
+    patients = _all_patient_rows(
+        hospital_id,
+        "patient_id,psgc_barangay_code,province,city,barangay",
+    )
+    code_lookup = _psgc_lookup(patients)
+    eligible = {
+        str(patient["patient_id"]): patient
+        for patient in patients
+        if _group_key(patient, code_lookup)
+    }
+    confirmed = set()
+    cutoff = before.astimezone(timezone.utc) if before else None
+    ids = list(eligible)
+
+    for beginning in range(0, len(ids), 100):
+        chunk = ids[beginning:beginning + 100]
+        offset = 0
+        while True:
+            exams_query = (
+                admin_supabase.table("examinations")
+                .select("patient_id,status,confirmed_label,reviewed_at,examination_date")
+                .in_("patient_id", chunk)
+                .in_("status", ELIGIBLE_STATUSES)
+            )
+            if cutoff:
+                exams_query = exams_query.lt("examination_date", cutoff.isoformat())
+            exams = exams_query.range(offset, offset + 999).execute().data or []
+            for exam in exams:
+                if exam.get("confirmed_label") not in POSITIVE_LABELS:
+                    continue
+                confirmed_at = _datetime(exam.get("reviewed_at")) or _datetime(
+                    exam.get("examination_date")
+                )
+                if cutoff and (not confirmed_at or confirmed_at >= before):
+                    continue
+                confirmed.add(str(exam["patient_id"]))
+            if len(exams) < 1000:
+                break
+            offset += len(exams)
+
+    counts = defaultdict(int)
+    for patient_id in confirmed:
+        counts[_group_key(eligible[patient_id], code_lookup)] += 1
+    return dict(counts)

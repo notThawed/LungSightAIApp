@@ -4,12 +4,13 @@ from html import escape
 import streamlit as st
 from shared.assets import load_css
 from shared.assets import image_path
+from backend.backend_utils.subscription_utils import get_active_subscription_plans
 
 
-SESSION_SECONDS = 15 * 60
+SESSION_SECONDS = 5 * 60
 
 DISCLAIMER = (
-    "DEMO ENVIRONMENT — All patient records and clinical information "
+    "WARNING: DEMO ENVIRONMENT — All patient records and clinical information "
     "are fictional. AI outputs are for product demonstration only "
     "and must not be used for medical decisions."
 )
@@ -150,7 +151,7 @@ def return_home():
     st.rerun()
 
 
-@st.fragment(run_every="1s")
+@st.fragment(run_every=1)
 def render_session_timer():
     """
     Refreshes only this fragment every second.
@@ -161,8 +162,8 @@ def render_session_timer():
 
     if seconds_left <= 0:
         clear_demo_session()
-        st.session_state["public_page"] = "home"
-        st.rerun()
+        st.session_state["lungsight_demo_expired"] = True
+        st.rerun(scope="app")
 
     minutes, seconds = divmod(seconds_left, 60)
 
@@ -309,7 +310,14 @@ def show_header():
             return_home()
 
     st.markdown(
-        f'<div class="demo-disclaimer">{DISCLAIMER}</div>',
+        f"""
+        <div class="demo-disclaimer">
+            <div class="demo-disclaimer-icon">
+                <span class="material-symbols-rounded">warning</span>
+            </div>
+            <div class="demo-disclaimer-text">{DISCLAIMER}</div>
+        </div>
+        """,
         unsafe_allow_html=True,
     )
 
@@ -335,7 +343,7 @@ def show_dashboard():
     section_heading(
         "OVERVIEW",
         "Clinical Operations Dashboard",
-        "A live-style snapshot of activity at Mandaue Demo Medical Center.",
+        "A live-style snapshot of activity at a Demo Medical Center.",
     )
 
     metrics = [
@@ -400,11 +408,6 @@ def show_dashboard():
         "dashboard-records",
     )
 
-    st.info(
-        "These are illustrative sample records. "
-        "They are not connected to a real hospital database."
-    )
-
 
 # ============================================================
 # PATIENT RECORDS
@@ -462,10 +465,6 @@ def show_patients():
         unsafe_allow_html=True,
     )
 
-    st.warning(
-        "This is a fictional patient profile. "
-        "No real patient information is displayed."
-    )
 
 
 # ============================================================
@@ -538,7 +537,7 @@ def render_demo_analysis_summary(result, filename):
     if result.get("overlay") is not None:
         st.image(result["overlay"], use_container_width=True)
     else:
-        st.info("Grad-CAM heatmap is unavailable for this image. The AI result was retained.")
+        None
 
 
 def show_xray_preview():
@@ -562,7 +561,7 @@ def show_xray_preview():
                 "<div class='demo-result-note'>Illustrative model output · Not a diagnosis</div></div>",
                 unsafe_allow_html=True,
             )
-        st.info("The sample result and heatmap are illustrative UI examples, not live model outputs.")
+
         if st.button("Try AI Analysis", key="demo_open_ai_analysis", type="primary", icon=":material/biotech:"):
             st.session_state["demo_ai_uploader_open"] = True
             clear_demo_ai_result()
@@ -679,7 +678,7 @@ def show_geospatial():
 
     left, right = st.columns([1.45, 1], gap="large")
     with left:
-        st.markdown("### Mandaue City · Case distribution")
+        st.markdown("### City · Case distribution")
         demo_map = folium.Map(
             location=[10.329, 123.939], zoom_start=13,
             tiles="OpenStreetMap", control_scale=True,
@@ -711,11 +710,7 @@ def show_geospatial():
         )
         st.markdown("<div class='demo-map-key'><span></span>Sample case concentration</div>", unsafe_allow_html=True)
 
-    st.info(
-        "The OpenStreetMap basemap shows real streets and geography. "
-        "Markers use approximate demonstration locations, and all "
-        "counts, populations, and rates are fictional sample data."
-    )
+
 
 
 # ============================================================
@@ -771,33 +766,112 @@ def show_inpatient():
                 unsafe_allow_html=True,
             )
 
-    st.info(
-        "This is a sample inpatient monitoring interface. "
-        "No real vitals are recorded or modified."
-    )
+
 
 
 # ============================================================
 # MAIN ENTRYPOINT
 # ============================================================
 
+@st.dialog("Your LungSight demo has ended", width="large")
+def show_demo_expired_dialog():
+    load_css("homepage.css")
+    st.markdown(
+        """
+        <style>
+        .st-key-demo_expired_explore_btn .stButton > button {
+            min-height: 52px !important;
+            background: linear-gradient(180deg, var(--brand-teal-light) 0%, var(--brand-teal) 100%) !important;
+            color: #fff !important; border: 1px solid rgba(255,255,255,.2) !important;
+            border-radius: 16px !important; font-weight: 800 !important;
+            box-shadow: 0 8px 26px rgba(15,124,136,.36) !important;
+            transition: all .22s cubic-bezier(.16,1,.3,1) !important;
+        }
+        .st-key-demo_expired_explore_btn .stButton > button:hover {
+            background: linear-gradient(180deg, var(--brand-cyan) 0%, var(--brand-teal) 100%) !important;
+            box-shadow: 0 12px 32px rgba(15,124,136,.46) !important;
+            transform: translateY(-2px) !important;
+        }
+        .st-key-demo_expired_explore_btn .stButton > button p {
+            color: #fff !important; font-weight: 800 !important; margin: 0 !important;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+    st.markdown(
+        "Explore the subscription plans available for your hospital and find the right fit for your team."
+    )
+    plans = get_active_subscription_plans()
+    if not plans:
+        st.info("Subscription plans are currently being updated.")
+    else:
+        cols = st.columns(min(len(plans), 3), gap="medium")
+        for index, plan in enumerate(plans):
+            with cols[index % len(cols)]:
+                plan_id = plan["plan_id"]
+                name = escape(str(plan.get("plan_name") or "LungSight Plan"))
+                description = escape(str(plan.get("description") or "Institutional pulmonary AI tools."))
+                monthly = float(plan.get("price_monthly") or 0)
+                yearly = float(plan.get("price_yearly") or 0)
+                users = plan.get("max_users")
+                patients = plan.get("max_patients")
+                xrays = plan.get("max_xrays_per_month")
+                is_popular = "professional" in name.lower()
+                badge = (
+                    "<div class='ls-plan-popular-badge'>"
+                    "<span class='material-symbols-rounded'>star</span>"
+                    "<span>RECOMMENDED</span></div>"
+                    if is_popular else ""
+                )
+                features = "".join(
+                    f"<div class='ls-plan-feature'><span>{label}</span><b>{value}</b></div>"
+                    for label, value in (
+                        ("Staff Users", "Unlimited" if users is None else f"{users:,}"),
+                        ("Patient Records", "Unlimited" if patients is None else f"{patients:,}"),
+                        ("X-rays / month", "Unlimited" if xrays is None else f"{xrays:,}"),
+                        ("ResNet-50 Engine", "Included"),
+                    )
+                )
+                card_key = f"plan_card_{plan_id}_popular" if is_popular else f"plan_card_{plan_id}"
+                with st.container(key=card_key):
+                    st.markdown(
+                        f"{badge}"
+                        "<div class='ls-plan-icon'><span class='material-symbols-rounded'>layers</span></div>"
+                        f"<p class='ls-plan-name'>{name}</p>"
+                        f"<p class='ls-plan-desc'>{description}</p>"
+                        "<div class='ls-plan-price-row'>"
+                        f"<p class='ls-plan-price'>₱{monthly:,.2f}</p><span>/ month</span></div>"
+                        f"<p class='ls-plan-yearly'>or ₱{yearly:,.2f} per year</p>"
+                        f"<div class='ls-plan-features'>{features}</div>",
+                        unsafe_allow_html=True,
+                    )
+
+    with st.container(key="demo_expired_explore_btn"):
+        continue_to_plans = st.button(
+            "Continue to Explore",
+            key="demo_expired_explore",
+            type="primary",
+            width="content",
+        )
+
+    if continue_to_plans:
+        st.session_state.pop("lungsight_demo_expired", None)
+        st.session_state["public_page"] = "home"
+        st.session_state["scroll_to_plans"] = True
+        st.rerun(scope="app")
+
 def show_demo():
     load_css("demo.css")
 
+    if st.session_state.get("lungsight_demo_expired"):
+        show_demo_expired_dialog()
+        return
+
     if not initialize_demo_session():
         clear_demo_session()
-        st.session_state["public_page"] = "home"
-
-        st.warning(
-            "Your 15-minute demonstration session has expired."
-        )
-
-        if st.button(
-            "Return to LungSight Homepage",
-            key="demo_expired_home",
-        ):
-            st.rerun()
-
+        st.session_state["lungsight_demo_expired"] = True
+        show_demo_expired_dialog()
         return
 
     show_header()
@@ -844,7 +918,7 @@ def show_demo():
                 st.session_state["lungsight_demo_page"] = page_name
                 st.rerun()
         st.markdown(
-            "<div class='demo-side-note'>Read-only preview<br><b>Fictional sample data</b></div>",
+            "<div class='demo-side-note'>Preview Only<br><b>Fictional sample data</b></div>",
             unsafe_allow_html=True,
         )
 
