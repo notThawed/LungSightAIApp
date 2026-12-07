@@ -319,6 +319,7 @@ footer,
 
 .ls-hero-title span {
     background: linear-gradient(135deg, var(--brand-teal) 0%, var(--brand-teal-light) 60%, var(--brand-cyan) 100%);
+    background-clip: text;
     -webkit-background-clip: text;
     -webkit-text-fill-color: transparent;
 }
